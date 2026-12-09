@@ -1,0 +1,49 @@
+using System.Windows;
+using Klondike.Core;
+
+namespace KlondikeDeluxe;
+
+/// <summary>
+/// Entry point. Picks a mode from the command line. --check and --frames
+/// run entirely offscreen and never create a Window.
+/// </summary>
+public partial class App : Application
+{
+    protected override void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+
+        LaunchOptions options;
+        try
+        {
+            options = LaunchOptions.Parse(e.Args);
+        }
+        catch (ArgumentException ex)
+        {
+            ConsoleOutput.Error(ex.Message);
+            Exit(2);
+            return;
+        }
+
+        switch (options.Mode)
+        {
+            case LaunchMode.Check:
+                Exit(HeadlessModes.RunCheck());
+                break;
+            case LaunchMode.Frames:
+                Exit(HeadlessModes.RunFrames(options.FramesDirectory!));
+                break;
+            default:
+                ShutdownMode = ShutdownMode.OnMainWindowClose;
+                MainWindow = new MainWindow();
+                MainWindow.Show();
+                break;
+        }
+    }
+
+    private void Exit(int code)
+    {
+        Environment.ExitCode = code;
+        Shutdown(code);
+    }
+}
