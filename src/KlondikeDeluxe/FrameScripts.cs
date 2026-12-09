@@ -11,8 +11,10 @@ public readonly record struct PointerEvent(double Time, PointerAction Action, Po
 /// <summary>
 /// A scripted performance: pointer events, how long to keep recording, and the position
 /// the game should be in at the end (so --check can verify the script did what it says).
+/// <see cref="Start"/>, when set, is a position partway through the deal's game to start
+/// from, reached off camera, instead of the deal itself.
 /// </summary>
-public sealed record FrameScript(string Name, double Duration, IReadOnlyList<PointerEvent> Events, GameState Expected)
+public sealed record FrameScript(string Name, double Duration, IReadOnlyList<PointerEvent> Events, GameState Expected, GameState? Start = null)
 {
     public int FrameCount => (int)Math.Ceiling(Duration * FrameScripts.FramesPerSecond) + 1;
 }
@@ -41,6 +43,9 @@ public static class FrameScripts
                        Prefers: state => WinningLine.Find(state) is { Count: <= MaxGameMoves }),
         ["undo"] = new(UndoDemo, Suits: state => UndoSetup(state) is not null),
         ["hint"] = new(HintDemo, Suits: state => HintPlan(state) is not null, Prefers: state => HintPlan(state, varied: true) is not null),
+        // Any deal it can win will do; without --seed, it picks one that leaves plenty to finish, stock included.
+        ["finish"] = new(FinishDemo, Suits: state => FinishStart(state) is not null,
+                         Prefers: state => FinishStart(state) is { } start && CardsLeft(start) >= 30 && start.Stock.Count + start.Waste.Count >= 6),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -188,6 +193,43 @@ public static class FrameScripts
         // Hold on the win banner for a few seconds.
         return new FrameScript("game", t + 3.0, events, Expected: current);
     }
+
+    /// <summary>
+    /// Starts at the moment the last face-down card has turned over in a winning game (AUTO
+    /// glows), presses AUTO, and watches every remaining card fly up, through to YOU WIN.
+    /// </summary>
+    private static FrameScript FinishDemo(GameState state, TableLayout layout)
+    {
+        var start = FinishStart(state)
+            ?? throw new InvalidOperationException("No winning line found quickly for this deal; try another --seed, or leave --seed out.");
+        var moves = AutoComplete.Moves(start);
+        var (_, ends) = TableView.AutoSchedule(moves);
+        var button = layout.AutoButtonRect;
+        var events = new List<PointerEvent>();
+
+        const double Press = 1.8;   // long enough to see the table and AUTO lighting up
+        AddClick(events, Press, new Point(button.X + button.Width * 0.5, button.Y + button.Height * 0.5));
+        var won = moves.Aggregate(start, Rules.Apply);
+        return new FrameScript("finish", Press + TableView.AutoStartDelay + ends + 3.0, events, Expected: won, Start: start);
+    }
+
+    /// <summary>
+    /// The first position along a winning line where every tableau card is face up, so
+    /// auto-complete can take over. Null if no winning line is found quickly.
+    /// </summary>
+    private static GameState? FinishStart(GameState deal)
+    {
+        if (WinningLine.Find(deal) is not { } line) return null;
+        var state = deal;
+        foreach (var move in line)
+        {
+            if (AutoComplete.CanFinish(state)) return state;
+            state = Rules.Apply(state, move);
+        }
+        return null;
+    }
+
+    private static int CardsLeft(GameState state) => Deck.Size - state.Foundations.Sum(f => f.Count);
 
     /// <summary>
     /// Three times over: press HINT, watch the glow, then make the move it shows.

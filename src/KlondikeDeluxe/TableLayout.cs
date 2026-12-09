@@ -52,6 +52,7 @@ public sealed class TableLayout
 
     public Rect UndoButtonRect => ButtonRect(0);
     public Rect HintButtonRect => ButtonRect(1);
+    public Rect AutoButtonRect => ButtonRect(2);
 
     /// <summary>A plaque for short messages ("NO MOVES LEFT"), centred low on the table.</summary>
     public Rect MessageRect

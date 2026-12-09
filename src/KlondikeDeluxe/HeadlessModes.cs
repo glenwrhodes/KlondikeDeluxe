@@ -73,6 +73,9 @@ public static class HeadlessModes
             if (CheckHint(game) is { } hintProblem)
                 return Fail(hintProblem);
 
+            if (CheckAuto(game) is { } autoProblem)
+                return Fail(autoProblem);
+
             var scripts = new List<string>();
             foreach (var name in FrameScripts.Names)
             {
@@ -89,6 +92,7 @@ public static class HeadlessModes
                 $"stock clicks through all {game.Stock.Count} cards and turns the waste back over; " +
                 $"double-clicking the last king up shows the win; UNDO takes a draw back; " +
                 $"HINT lights a legal move (found in {hintMs} ms) and says when there are none; " +
+                $"AUTO waits for every card to be face up, then finishes the game; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
             return 0;
         }
@@ -177,6 +181,51 @@ public static class HeadlessModes
         return null;
     }
 
+    /// <summary>A game one card from won: the king of clubs alone in column 1, everything else up.</summary>
+    private static GameState OneKingFromWon()
+    {
+        static ImmutableList<Card> UpTo(Suit suit, Rank top) =>
+            Enumerable.Range(1, (int)top).Select(r => new Card((Rank)r, suit)).ToImmutableList();
+
+        var king = new Card(Rank.King, Suit.Clubs);
+        return new GameState(0, [], [],
+            [UpTo(Suit.Spades, Rank.King), UpTo(Suit.Hearts, Rank.King), UpTo(Suit.Clubs, Rank.Queen), UpTo(Suit.Diamonds, Rank.King)],
+            Enumerable.Range(0, GameState.TableauColumns)
+                .Select(c => c == 0 ? ImmutableList.Create(new TableauCard(king, FaceUp: true)) : ImmutableList<TableauCard>.Empty)
+                .ToImmutableArray());
+    }
+
+    /// <summary>
+    /// Clicks AUTO on a fresh deal (nothing happens), then in a game one card from won, and
+    /// checks the last card flies up and the win shows once it lands. Returns a problem
+    /// description, or null if all is well.
+    /// </summary>
+    private static string? CheckAuto(GameState game)
+    {
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock };
+        var layout = new TableLayout(new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight));
+        OffscreenRenderer.Render(view);
+        var button = layout.AutoButtonRect;
+        var press = new Point(button.X + button.Width / 2, button.Y + button.Height / 2);
+
+        view.PointerDown(press);
+        view.PointerUp(press);
+        if (view.IsAutoCompleting || view.State != game) return "AUTO did something with face-down cards still on the table";
+
+        view.State = OneKingFromWon();
+        view.PointerDown(press);
+        view.PointerUp(press);
+        if (!view.IsAutoCompleting) return "AUTO did not start in a game one card from won";
+        clock.Now = TableView.AutoStartDelay + TableView.AutoFlySeconds / 2;
+        if (!Rules.IsWon(view.State!) || !view.IsAnimating) return "the last card is not on its way up halfway through auto-complete";
+        clock.Now = TableView.AutoStartDelay + TableView.AutoFlySeconds + 0.05;
+        if (view.IsAnimating) return "auto-complete never finished";
+        if (!IsNavy(ReadPixel(Snapshot(view), new Point(OffscreenRenderer.FrameWidth * 0.315, OffscreenRenderer.FrameHeight * 0.5))))
+            return "no win banner after auto-complete";
+        return null;
+    }
+
     /// <summary>
     /// Sets up a game one card from won (the king of clubs alone in column 1), double-clicks
     /// the king, and checks it flies up, the game is won and the win banner shows only once
@@ -184,15 +233,7 @@ public static class HeadlessModes
     /// </summary>
     private static string? CheckWin()
     {
-        static ImmutableList<Card> UpTo(Suit suit, Rank top) =>
-            Enumerable.Range(1, (int)top).Select(r => new Card((Rank)r, suit)).ToImmutableList();
-
-        var king = new Card(Rank.King, Suit.Clubs);
-        var almost = new GameState(0, [], [],
-            [UpTo(Suit.Spades, Rank.King), UpTo(Suit.Hearts, Rank.King), UpTo(Suit.Clubs, Rank.Queen), UpTo(Suit.Diamonds, Rank.King)],
-            Enumerable.Range(0, GameState.TableauColumns)
-                .Select(c => c == 0 ? ImmutableList.Create(new TableauCard(king, FaceUp: true)) : ImmutableList<TableauCard>.Empty)
-                .ToImmutableArray());
+        var almost = OneKingFromWon();
 
         var clock = new ManualClock();
         var view = new TableView { State = almost, Clock = clock };
@@ -362,6 +403,7 @@ public static class HeadlessModes
         var view = new TableView { State = game, Clock = clock };
         OffscreenRenderer.Render(view);
         var script = FrameScripts.Build(name, game, new TableLayout(view.RenderSize));
+        if (script.Start is { } start) view.State = start;
 
         Play(view, clock, script, onFrame: null);
         clock.Now = script.Duration;
@@ -436,6 +478,7 @@ public static class HeadlessModes
         var view = new TableView { State = game, Clock = clock, StaticLayerScale = scale };
         var size = new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight);
         var script = FrameScripts.Build(scriptName, game, new TableLayout(size));
+        if (script.Start is { } start) view.State = start;
         OffscreenRenderer.Render(view);  // lay the view out before the first pointer event
 
         // PNG encoding is the slowest part of a frame, so it runs on background threads,

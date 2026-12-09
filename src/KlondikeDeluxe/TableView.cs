@@ -33,6 +33,42 @@ public sealed class TableView : FrameworkElement
     public const double HintSeconds = 2.4;
 
     /// <summary>
+    /// Auto-complete: a short wait after AUTO is pressed, how long each card takes to fly up,
+    /// and the gap between one card leaving and the next (or a draw from the stock).
+    /// </summary>
+    public const double AutoStartDelay = 0.15, AutoFlySeconds = 0.42, AutoUpGap = 0.11, AutoDrawGap = 0.16;
+
+    /// <summary>A card flying up to a foundation during auto-complete, from where it lay.</summary>
+    private sealed record AutoFlyer(Card Card, Rect From, int Foundation, double StartsAt);
+
+    private readonly Queue<(Move Move, double At)> _autoQueue = new();
+    private readonly List<AutoFlyer> _autoFlyers = new();
+    private double _autoFlashAt = double.NegativeInfinity, _autoOfferedAt = double.NegativeInfinity;
+
+    /// <summary>
+    /// When each auto-complete move starts, in seconds after the first, and when the last one
+    /// has finished. Cards go up one after another, overlapping; a draw waits for its card to
+    /// land on the waste before that card goes up, and turning the waste over waits to land too.
+    /// </summary>
+    public static (double[] Starts, double Ends) AutoSchedule(IReadOnlyList<Move> moves)
+    {
+        var starts = new double[moves.Count];
+        double t = 0, ends = 0;
+        for (int i = 0; i < moves.Count; i++)
+        {
+            starts[i] = t;
+            var move = moves[i];
+            bool fromStock = move == Move.Draw, recycle = move.To.Kind == PileKind.Stock;
+            ends = t + (fromStock || recycle ? DealSeconds : AutoFlySeconds);
+            bool nextFromWaste = i + 1 < moves.Count && moves[i + 1].From.Kind == PileKind.Waste && moves[i + 1].To.Kind != PileKind.Stock;
+            t += recycle || (fromStock && nextFromWaste) ? DealSeconds + 0.02
+               : fromStock ? AutoDrawGap
+               : AutoUpGap;
+        }
+        return (starts, ends);
+    }
+
+    /// <summary>
     /// A card in a column turning over, starting at <see cref="StartsAt"/>: face up when it is
     /// uncovered, face down again when that move is undone. <see cref="Depth"/> is how many
     /// cards lie on top of it (0 for the top card).
@@ -64,7 +100,11 @@ public sealed class TableView : FrameworkElement
     /// </summary>
     public GameState? State
     {
-        get => _state;
+        get
+        {
+            AdvanceAuto(Clock.Now);   // auto-complete moves that are due have been made
+            return _state;
+        }
         set
         {
             _state = value;
@@ -72,16 +112,88 @@ public sealed class TableView : FrameworkElement
             _drag.Stop();
             _flips.Clear();
             _flights.Clear();
+            _autoQueue.Clear();
+            _autoFlyers.Clear();
             _hintAt = double.NegativeInfinity;
+            _autoOfferedAt = value is not null && AutoComplete.CanFinish(value) ? Clock.Now : double.NegativeInfinity;
             InvalidateVisual();
+        }
+    }
+
+    /// <summary>True while auto-complete is sending cards up (the table takes no input then).</summary>
+    public bool IsAutoCompleting
+    {
+        get
+        {
+            AdvanceAuto(Clock.Now);
+            return _autoQueue.Count > 0;
+        }
+    }
+
+    /// <summary>Every tableau card is face up, so AUTO can finish the game.</summary>
+    public bool CanAutoComplete => _state is not null && !IsAutoCompleting && AutoComplete.CanFinish(_state);
+
+    /// <summary>
+    /// Finish the game: every remaining card flies up to its foundation, lowest first, one
+    /// after another, with draws from the stock as needed. Returns true if it started.
+    /// </summary>
+    public bool StartAutoComplete()
+    {
+        if (!CanAutoComplete || _drag.IsHeld) return false;
+        double now = Clock.Now;
+        _drag.Stop();
+        var moves = AutoComplete.Moves(_state!);
+        var (starts, _) = AutoSchedule(moves);
+        for (int i = 0; i < moves.Count; i++)
+            _autoQueue.Enqueue((moves[i], now + AutoStartDelay + starts[i]));
+        _hintAt = double.NegativeInfinity;
+        _autoFlashAt = now;
+        Redraw();
+        return true;
+    }
+
+    /// <summary>
+    /// Makes every auto-complete move whose time has come, each at its scheduled time (not
+    /// whenever a frame happens to be drawn), so the pictures are the same however often it runs.
+    /// </summary>
+    private void AdvanceAuto(double now)
+    {
+        if (_autoQueue.Count == 0) return;
+        var layout = new TableLayout(RenderSize);
+        while (_autoQueue.TryPeek(out var next) && next.At <= now)
+        {
+            _autoQueue.Dequeue();
+            var move = next.Move;
+            if (move == Move.Draw)
+            {
+                var card = _state!.Stock[^1];
+                Play(move);
+                _flights.Add(new CardFlight(card, PileKind.Waste, next.At));
+            }
+            else if (move.To.Kind == PileKind.Stock)
+            {
+                var top = _state!.Waste[^1];
+                Play(move);
+                _flights.RemoveAll(f => f.To == PileKind.Waste);
+                _flights.Add(new CardFlight(top, PileKind.Stock, next.At, WholePile: true));
+            }
+            else
+            {
+                var from = layout.TopCardRect(_state!, move.From);
+                var card = move.From.Kind == PileKind.Waste ? _state!.Waste[^1] : _state!.Tableau[move.From.Index][^1].Card;
+                Play(move);
+                if (move.From.Kind == PileKind.Waste)
+                    _flights.RemoveAll(f => f.To == PileKind.Waste);
+                _autoFlyers.Add(new AutoFlyer(card, from, move.To.Index, next.At));
+            }
         }
     }
 
     /// <summary>True if there is a move to take back.</summary>
     public bool CanUndo => _history?.CanUndo ?? false;
 
-    /// <summary>True until the game is won: there may be a hint to give.</summary>
-    public bool CanHint => _state is not null && !Rules.IsWon(_state);
+    /// <summary>True until the game is won (and not while auto-complete runs): there may be a hint to give.</summary>
+    public bool CanHint => _state is not null && !Rules.IsWon(_state) && !IsAutoCompleting;
 
     /// <summary>The move the hint is showing right now, if any.</summary>
     public Move? CurrentHint => HintShowing ? _hint : null;
@@ -95,7 +207,11 @@ public sealed class TableView : FrameworkElement
     private GameState Play(Move move)
     {
         _hintAt = double.NegativeInfinity;
-        return _state = _history!.Play(move);
+        bool couldFinish = AutoComplete.CanFinish(_state!);
+        _state = _history!.Play(move);
+        if (!couldFinish && AutoComplete.CanFinish(_state))
+            _autoOfferedAt = Clock.Now;   // the last card has turned over: AUTO lights up
+        return _state;
     }
 
     /// <summary>
@@ -153,8 +269,12 @@ public sealed class TableView : FrameworkElement
             double now = Clock.Now;
             _flips.RemoveAll(f => now >= f.StartsAt + FlipSeconds);
             _flights.RemoveAll(f => now >= f.StartsAt + DealSeconds);
-            return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0
-                || now < Math.Max(_undoFlashAt, _hintFlashAt) + ButtonFlashSeconds || now < _hintAt + HintSeconds;
+            AdvanceAuto(now);
+            _autoFlyers.RemoveAll(f => now >= f.StartsAt + AutoFlySeconds);
+            return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0 || _autoQueue.Count > 0 || _autoFlyers.Count > 0
+                || now < Math.Max(Math.Max(_undoFlashAt, _hintFlashAt), _autoFlashAt) + ButtonFlashSeconds
+                || now < _hintAt + HintSeconds
+                || (now < _autoOfferedAt + HintSeconds && _autoQueue.Count == 0 && _state is not null && AutoComplete.CanFinish(_state));
         }
     }
 
@@ -180,10 +300,16 @@ public sealed class TableView : FrameworkElement
     /// </summary>
     public void PointerDown(Point p)
     {
-        if (_state is null || _drag.IsHeld) return;
+        if (_state is null || _drag.IsHeld || IsAutoCompleting) return;
         double now = Clock.Now;
         var layout = new TableLayout(RenderSize);
 
+        if (layout.AutoButtonRect.Contains(p))
+        {
+            _lastPress = null;
+            StartAutoComplete();
+            return;
+        }
         if (layout.UndoButtonRect.Contains(p))
         {
             _lastPress = null;
@@ -274,7 +400,7 @@ public sealed class TableView : FrameworkElement
     /// </summary>
     public bool Undo()
     {
-        if (_history is not { CanUndo: true } || _drag.IsHeld) return false;
+        if (_history is not { CanUndo: true } || _drag.IsHeld || IsAutoCompleting) return false;
         double now = Clock.Now;
         var layout = new TableLayout(RenderSize);
         var after = _state!;
@@ -465,7 +591,7 @@ public sealed class TableView : FrameworkElement
             packed |= (long)Waste << 35;
             packed |= (long)Stock << 41;
             for (int f = 0; f < Foundations.Length; f++)
-                packed |= (long)Math.Min(Foundations[f], 3) << (47 + f * 2);
+                packed |= (long)Math.Min(Foundations[f], 7) << (47 + f * 3);
             return packed;
         }
     }
@@ -502,13 +628,22 @@ public sealed class TableView : FrameworkElement
         foreach (var flight in _flights)
             hidden.Add(new Pile(flight.To), flight.WholePile ? Hidden.WholePile : 1);
 
+        foreach (var flyer in _autoFlyers)
+            hidden.Add(Pile.Foundation(flyer.Foundation), 1);
+
         if (StaticLayerScale is { } scale)
             dc.DrawImage(StaticLayer(layout, hidden, scale), new Rect(RenderSize));
         else
             DrawStatic(dc, layout, hidden);
 
-        DrawButton(dc, layout.UndoButtonRect, "UNDO", CanUndo, flash: 1 - (now - _undoFlashAt) / ButtonFlashSeconds);
+        DrawButton(dc, layout.UndoButtonRect, "UNDO", CanUndo && _autoQueue.Count == 0, flash: 1 - (now - _undoFlashAt) / ButtonFlashSeconds);
         DrawButton(dc, layout.HintButtonRect, "HINT", CanHint, flash: 1 - (now - _hintFlashAt) / ButtonFlashSeconds);
+        bool canAuto = CanAutoComplete;
+        DrawButton(dc, layout.AutoButtonRect, "AUTO", canAuto, flash: 1 - (now - _autoFlashAt) / ButtonFlashSeconds);
+        double offered = now - _autoOfferedAt;
+        if (canAuto && offered < HintSeconds)   // it has just become possible: make the button glow
+            DrawGlow(dc, layout.AutoButtonRect, layout.CardWidth,
+                Math.Min(Easing.Clamp01(offered / 0.15), Easing.Clamp01((HintSeconds - offered) / 0.35)), offered / GlowPulseSeconds % 1);
 
         foreach (var flip in _flips)
         {
@@ -549,11 +684,21 @@ public sealed class TableView : FrameworkElement
             }
         }
 
+        // Auto-complete: each card rises off the table and lands on its foundation; later ones fly over earlier ones.
+        foreach (var flyer in _autoFlyers)
+        {
+            double e = Easing.InOutSine((now - flyer.StartsAt) / AutoFlySeconds);
+            var to = layout.FoundationRect(flyer.Foundation);
+            var from = flyer.From;
+            var rect = new Rect(from.X + (to.X - from.X) * e, from.Y + (to.Y - from.Y) * e, to.Width, to.Height);
+            DrawLifted(dc, flyer.Card, rect, 0.8 * Math.Sin(Math.PI * e));
+        }
+
         if (moving is { } m)
             for (int i = 0; i < m.Rects.Length; i++)
                 DrawLifted(dc, _drag.Cards[i], m.Rects[i], m.Lift);
 
-        if (Rules.IsWon(_state) && !_drag.IsActive)
+        if (Rules.IsWon(_state) && !_drag.IsActive && _autoFlyers.Count == 0)
             DrawWinBanner(dc);
     }
 
