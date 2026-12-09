@@ -60,9 +60,71 @@ public static class CardPainter
     public static Point PipCentre(int col, double row) =>
         new(Centre.X + col * PipColumnGap, PipTop + row * (PipBottom - PipTop));
 
+    // Each face, the back and each slot outline is drawn once into a frozen Drawing in
+    // design space, then reused at any position and size. This keeps redraws cheap
+    // enough to animate the whole table at 60 fps.
+    private static readonly Dictionary<Card, Drawing> FaceCache = new();
+    private static readonly Dictionary<SlotKind, Drawing> SlotCache = new();
+    private static readonly Lazy<Drawing> BackDrawing = new(() => Record(dc =>
+    {
+        DrawShadow(dc);
+        CardBackPainter.Draw(dc);
+    }));
+
     public static void DrawFace(DrawingContext dc, Card card, Rect target)
     {
+        if (!FaceCache.TryGetValue(card, out var drawing))
+            FaceCache[card] = drawing = Record(d => PaintFace(d, card));
+        DrawInDesignSpace(dc, drawing, target);
+    }
+
+    public static void DrawBack(DrawingContext dc, Rect target) => DrawInDesignSpace(dc, BackDrawing.Value, target);
+
+    public static void DrawSlot(DrawingContext dc, Rect target, SlotKind kind)
+    {
+        if (!SlotCache.TryGetValue(kind, out var drawing))
+            SlotCache[kind] = drawing = Record(d => PaintSlot(d, kind));
+        DrawInDesignSpace(dc, drawing, target);
+    }
+
+    /// <summary>
+    /// The deeper, wider shadow a card casts when lifted off the table.
+    /// <paramref name="lift"/> runs from 0 (on the table) to 1 (fully raised).
+    /// </summary>
+    public static void DrawLiftShadow(DrawingContext dc, Rect target, double lift)
+    {
+        if (lift <= 0) return;
         PushDesignSpace(dc, target);
+        for (int i = 8; i >= 1; i--)
+        {
+            var r = CardBounds;
+            r.Offset(4 + 9 * lift, 7 + 18 * lift);
+            r.Inflate(i * (1.5 + 2.5 * lift), i * (1.5 + 2.5 * lift));
+            dc.PushOpacity(lift);
+            dc.DrawRoundedRectangle(Shade, null, r, CornerRadius + i * 2, CornerRadius + i * 2);
+            dc.Pop();
+        }
+        dc.Pop();
+    }
+
+    private static void DrawInDesignSpace(DrawingContext dc, Drawing drawing, Rect target)
+    {
+        PushDesignSpace(dc, target);
+        dc.DrawDrawing(drawing);
+        dc.Pop();
+    }
+
+    private static Drawing Record(Action<DrawingContext> paint)
+    {
+        var group = new DrawingGroup();
+        using (var dc = group.Open())
+            paint(dc);
+        group.Freeze();
+        return group;
+    }
+
+    private static void PaintFace(DrawingContext dc, Card card)
+    {
         DrawShadow(dc);
         dc.DrawRoundedRectangle(Ivory, EdgePen, CardBounds, CornerRadius, CornerRadius);
         DrawFrame(dc);
@@ -77,15 +139,6 @@ public static class CardPainter
             case Rank.Jack or Rank.Queen or Rank.King: CourtPainter.Draw(dc, card); break;
             default: DrawPips(dc, card); break;
         }
-        dc.Pop();
-    }
-
-    public static void DrawBack(DrawingContext dc, Rect target)
-    {
-        PushDesignSpace(dc, target);
-        DrawShadow(dc);
-        CardBackPainter.Draw(dc);
-        dc.Pop();
     }
 
     private static readonly Brush SlotFill = Solid(Color.FromArgb(0x26, 0x00, 0x14, 0x08));
@@ -95,9 +148,8 @@ public static class CardPainter
     /// Outline of an empty pile: a darker inset in the felt with a soft gold rule.
     /// Foundations also carry a faint sunburst ring, echoing the aces that start them.
     /// </summary>
-    public static void DrawSlot(DrawingContext dc, Rect target, SlotKind kind)
+    private static void PaintSlot(DrawingContext dc, SlotKind kind)
     {
-        PushDesignSpace(dc, target);
         var bounds = CardBounds;
         bounds.Inflate(-2, -2);
         dc.DrawRoundedRectangle(SlotFill, null, bounds, CornerRadius, CornerRadius);
@@ -116,7 +168,6 @@ public static class CardPainter
             dc.DrawEllipse(null, GoldLight, Centre, 70, 70);
             dc.Pop();
         }
-        dc.Pop();
     }
 
     private static void PushDesignSpace(DrawingContext dc, Rect target)

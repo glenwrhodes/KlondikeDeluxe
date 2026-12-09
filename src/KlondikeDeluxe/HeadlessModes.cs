@@ -1,4 +1,5 @@
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -52,11 +53,15 @@ public static class HeadlessModes
             if (!(top.R > 200 && top.G > 200 && top.B > 180))
                 return Fail($"top card of column 7 is not face up (got {top})");
 
+            foreach (bool cached in new[] { false, true })
+                if (CheckDrag(game, cached) is { } dragProblem)
+                    return Fail(dragProblem + (cached ? " (recording path, cached table layer)" : " (window path)"));
+
             if (Application.Current.Windows.Count != 0)
                 return Fail("a window was created in check mode");
 
             ConsoleOutput.Line($"check ok: dealt game #{seed} and rendered {frame.PixelWidth}x{frame.PixelHeight} offscreen; " +
-                $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}");
+                $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home");
             return 0;
         }
         catch (Exception ex)
@@ -65,18 +70,75 @@ public static class HeadlessModes
         }
     }
 
-    public static int RunFrames(string directory, int scale, int seed)
+    /// <summary>
+    /// Drives a drag on column 1 through the same pointer methods the mouse uses, on a manual clock,
+    /// and checks the pictures: the card leaves its column, follows the pointer, and slides back home.
+    /// Returns a problem description, or null if all is well.
+    /// </summary>
+    private static string? CheckDrag(GameState game, bool cachedLayer)
+    {
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock, StaticLayerScale = cachedLayer ? 1 : null };
+        var size = new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight);
+        var layout = new TableLayout(size);
+        var home = layout.TableauCardRects(0, game.Tableau[0])[^1];  // column 1 holds a single card
+        var homeSample = CardPainter.DesignToTarget(home, new Point(5, 175));
+        OffscreenRenderer.Render(view);
+
+        var grab = new Point(home.X + home.Width / 2, home.Y + home.Height / 2);
+        var carry = new Vector(layout.CardWidth * 2.5, layout.CardHeight * 1.6);
+        view.PointerDown(grab);
+        clock.Now = 0.2;
+        view.PointerMove(grab + carry);
+        var held = Snapshot(view);
+        var carried = CardPainter.DesignToTarget(Rect.Offset(home, carry), new Point(125, 175));
+        if (!view.IsAnimating) return "pressing on column 1's top card did not pick it up";
+        if (IsIvory(ReadPixel(held, homeSample))) return "a held card still shows in its column";
+        if (IsFelt(ReadPixel(held, carried)))
+            return $"the held card is not under the pointer (felt showing: {ReadPixel(held, carried)})";
+
+        view.PointerUp(grab + carry);
+        clock.Now = 0.2 + DragController.ReturnSeconds + 0.05;
+        var settled = Snapshot(view);
+        if (view.IsAnimating) return "the released card never finished sliding home";
+        if (!IsIvory(ReadPixel(settled, homeSample))) return "the released card did not come back to its column";
+        return null;
+    }
+
+    private static BitmapSource Snapshot(TableView view)
+    {
+        view.InvalidateVisual();
+        return OffscreenRenderer.Render(view);
+    }
+
+    public static int RunFrames(string directory, int scale, int seed, string? scriptName)
     {
         try
         {
+            if (scriptName is not null && !FrameScripts.Exists(scriptName))
+            {
+                ConsoleOutput.Error($"Unknown script '{scriptName}'. Scripts: {string.Join(", ", FrameScripts.Names)}");
+                return 2;
+            }
+
             var game = GameState.Deal(seed);
             Directory.CreateDirectory(directory);
-            var path = Path.GetFullPath(Path.Combine(directory, "frame_00001.png"));
-            var frame = OffscreenRenderer.Render(new TableView { State = game }, scale: scale);
-            OffscreenRenderer.SavePng(frame, path);
-
             var faceUp = string.Join(" ", game.Tableau.Select(c => c[^1].Card));
-            ConsoleOutput.Line($"frames: game #{seed} (face up: {faceUp}), wrote 1 frame ({frame.PixelWidth}x{frame.PixelHeight}) to {path}");
+
+            if (scriptName is null)
+            {
+                var path = FramePath(directory, 1);
+                var frame = OffscreenRenderer.Render(new TableView { State = game }, scale: scale);
+                OffscreenRenderer.SavePng(frame, path);
+                ConsoleOutput.Line($"frames: game #{seed} (face up: {faceUp}), wrote 1 frame ({frame.PixelWidth}x{frame.PixelHeight}) to {path}");
+                return 0;
+            }
+
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            int written = RecordScript(directory, scale, game, scriptName);
+            ConsoleOutput.Line($"frames: game #{seed} (face up: {faceUp}), script '{scriptName}': wrote {written} frames " +
+                $"({(double)written / FrameScripts.FramesPerSecond:F2} s at {FrameScripts.FramesPerSecond} fps) to {Path.GetFullPath(directory)} " +
+                $"in {timer.Elapsed.TotalSeconds:F0} s");
             return 0;
         }
         catch (Exception ex)
@@ -84,6 +146,60 @@ public static class HeadlessModes
             return Fail(ex.ToString());
         }
     }
+
+    /// <summary>
+    /// Plays a script into a table view on a manual clock, one frame every 1/60 s, feeding each
+    /// pointer event through the same methods the mouse handlers call, and saves every frame.
+    /// </summary>
+    private static int RecordScript(string directory, int scale, GameState game, string scriptName)
+    {
+        // Old frames from a longer recording would otherwise be mixed into this one.
+        foreach (var old in Directory.EnumerateFiles(directory, "frame_*.png"))
+            File.Delete(old);
+
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock, StaticLayerScale = scale };
+        var size = new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight);
+        var script = FrameScripts.Build(scriptName, game, new TableLayout(size));
+        OffscreenRenderer.Render(view);  // lay the view out before the first pointer event
+
+        // PNG encoding is the slowest part of a frame, so it runs on background threads,
+        // with a cap on how many finished frames can wait in memory.
+        var saving = new Queue<Task>();
+        int maxSaving = Math.Max(2, Environment.ProcessorCount / 2);
+
+        int next = 0;
+        for (int frame = 0; frame < script.FrameCount; frame++)
+        {
+            clock.Now = (double)frame / FrameScripts.FramesPerSecond;
+            while (next < script.Events.Count && script.Events[next].Time <= clock.Now + 1e-9)
+            {
+                var e = script.Events[next++];
+                switch (e.Action)
+                {
+                    case PointerAction.Down: view.PointerDown(e.Position); break;
+                    case PointerAction.Move: view.PointerMove(e.Position); break;
+                    case PointerAction.Up: view.PointerUp(e.Position); break;
+                }
+            }
+
+            view.InvalidateVisual();
+            var bitmap = OffscreenRenderer.Render(view, scale: scale);   // frozen, so safe to hand to another thread
+            var path = FramePath(directory, frame + 1);
+            saving.Enqueue(Task.Run(() => OffscreenRenderer.SavePng(bitmap, path)));
+            if (saving.Count >= maxSaving)
+                saving.Dequeue().Wait();
+        }
+        Task.WaitAll(saving.ToArray());
+        return script.FrameCount;
+    }
+
+    private static string FramePath(string directory, int number) =>
+        Path.GetFullPath(Path.Combine(directory, $"frame_{number:D5}.png"));
+
+    private static bool IsIvory(Color c) => c.R > 200 && c.G > 200 && c.B > 180;
+
+    private static bool IsFelt(Color c) => c.G > c.R + 20 && c.G > c.B + 20;
 
     private static bool IsNavy(Color c) => c.B > c.R + 15 && c.B > c.G && c.B < 140;
 

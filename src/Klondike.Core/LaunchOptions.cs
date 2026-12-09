@@ -15,8 +15,9 @@ public enum LaunchMode
 /// Parsed command line. Kept free of WPF so it can be unit-tested.
 /// <see cref="Scale"/> multiplies the 1920x1080 frame resolution (2 = 3840x2160).
 /// <see cref="Seed"/> picks the deal; null means "choose one" (random when playing).
+/// <see cref="Script"/> names a scripted performance to record frame by frame; null records one still frame.
 /// </summary>
-public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = null, int Scale = 1, int? Seed = null)
+public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = null, int Scale = 1, int? Seed = null, string? Script = null)
 {
     public const int MaxScale = 4;
 
@@ -26,6 +27,7 @@ public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = nu
         string? framesDir = null;
         int scale = 1;
         int? seed = null;
+        string? script = null;
 
         for (int i = 0; i < args.Count; i++)
         {
@@ -51,6 +53,11 @@ public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = nu
                     seed = s;
                     i++;
                     break;
+                case "--script":
+                    if (i + 1 >= args.Count || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                        throw new ArgumentException("--script needs a script name, e.g. --script drag");
+                    script = args[++i];
+                    break;
                 default:
                     throw new ArgumentException($"Unknown argument: {args[i]}");
             }
@@ -58,8 +65,10 @@ public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = nu
 
         if (scale != 1 && mode != LaunchMode.Frames)
             throw new ArgumentException("--scale only applies to --frames");
+        if (script is not null && mode != LaunchMode.Frames)
+            throw new ArgumentException("--script only applies to --frames");
 
-        return new LaunchOptions(mode, framesDir, scale, seed);
+        return new LaunchOptions(mode, framesDir, scale, seed, script);
     }
 
     private static LaunchMode SetMode(LaunchMode current, LaunchMode requested) =>

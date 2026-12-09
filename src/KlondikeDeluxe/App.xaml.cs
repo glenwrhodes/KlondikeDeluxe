@@ -25,13 +25,17 @@ public partial class App : Application
             return;
         }
 
+        if (options.Mode != LaunchMode.Play)
+            PowerThrottling.DisableForThisProcess();
+
         switch (options.Mode)
         {
             case LaunchMode.Check:
                 ExitWith(HeadlessModes.RunCheck(options.Seed ?? HeadlessModes.DefaultSeed));
                 break;
             case LaunchMode.Frames:
-                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!, options.Scale, options.Seed ?? HeadlessModes.DefaultSeed));
+                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!, options.Scale,
+                    options.Seed ?? HeadlessModes.DefaultSeed, options.Script));
                 break;
             default:
                 // Playing without --seed gets a fresh random deal each time.

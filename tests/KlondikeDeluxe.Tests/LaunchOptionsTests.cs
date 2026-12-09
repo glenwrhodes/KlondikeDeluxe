@@ -33,6 +33,13 @@ public class LaunchOptionsTests
         Assert.Equal(7, LaunchOptions.Parse(["--seed", "7"]).Seed);
     }
 
+    [Fact]
+    public void Script_IsOptional()
+    {
+        Assert.Null(LaunchOptions.Parse(["--frames", "out"]).Script);
+        Assert.Equal("drag", LaunchOptions.Parse(["--frames", "out", "--script", "drag"]).Script);
+    }
+
     [Theory]
     [InlineData("--frames")]
     [InlineData("--frames", "--check")]
@@ -45,6 +52,8 @@ public class LaunchOptionsTests
     [InlineData("--frames", "x", "--seed")]
     [InlineData("--frames", "x", "--seed", "-1")]
     [InlineData("--frames", "x", "--seed", "abc")]
+    [InlineData("--frames", "x", "--script")]
+    [InlineData("--check", "--script", "drag")]
     public void BadArguments_Throw(params string[] args) =>
         Assert.Throws<ArgumentException>(() => LaunchOptions.Parse(args));
 }
