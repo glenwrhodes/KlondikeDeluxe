@@ -1,20 +1,10 @@
 using System.Text;
-using Klondike.Core;
 
-namespace KlondikeDeluxe;
+namespace Klondike.Core;
 
 /// <summary>
-/// Finds a sequence of moves that wins a deal, for the "game" frames script. A depth-first
-/// search over <see cref="Rules.LegalMoves"/> that never visits the same position twice,
-/// with some pruning to keep it quick:
-/// <list type="bullet">
-/// <item>a card that can safely go up (an ace or two, or one whose lower opposite-colour cards
-///   are already up, so nothing will ever need to sit on it) goes up without trying anything else;</item>
-/// <item>moves between columns are only tried if they turn a card over, empty a column for a
-///   king, or let the card they expose go up;</item>
-/// <item>foundation cards are never taken back down, and of several empty columns or
-///   foundations only the first is tried.</item>
-/// </list>
+/// Finds a sequence of moves that wins a deal, for hints and the "game" frames script. A
+/// depth-first search over <see cref="UsefulMoves"/> that never visits the same position twice.
 /// It gives up after <c>budget</c> positions, so a deal it can't win quickly returns null.
 /// </summary>
 public static class WinningLine
@@ -45,7 +35,7 @@ public static class WinningLine
         var seen = new HashSet<string> { Key(start) };
         var path = new List<Move>();   // the moves leading to each position on the stack but the first
         var stack = new Stack<(GameState State, IEnumerator<Move> Moves)>();
-        stack.Push((start, Candidates(start).GetEnumerator()));
+        stack.Push((start, UsefulMoves(start).GetEnumerator()));
 
         while (stack.Count > 0)
         {
@@ -68,13 +58,25 @@ public static class WinningLine
             if (seen.Count > budget) return null;
 
             path.Add(move);
-            stack.Push((next, Candidates(next).GetEnumerator()));
+            stack.Push((next, UsefulMoves(next).GetEnumerator()));
         }
         return null;
     }
 
-    /// <summary>The moves worth trying in this position, most promising first.</summary>
-    private static List<Move> Candidates(GameState state)
+    /// <summary>
+    /// The legal moves worth making in this position, most promising first. Moves that only
+    /// shuffle cards about are left out:
+    /// <list type="bullet">
+    /// <item>a card that can safely go up (an ace or two, or one whose lower opposite-colour cards
+    ///   are already up, so nothing will ever need to sit on it) goes up without anything else offered;</item>
+    /// <item>moves between columns are only offered if they turn a card over, empty a column for a
+    ///   king, or let the card they expose go up;</item>
+    /// <item>foundation cards are never taken back down, and of several empty columns or
+    ///   foundations only the first is offered.</item>
+    /// </list>
+    /// Drawing from the stock (or turning the waste back over) comes last.
+    /// </summary>
+    public static IReadOnlyList<Move> UsefulMoves(GameState state)
     {
         var legal = Rules.LegalMoves(state).ToList();
 
@@ -139,7 +141,7 @@ public static class WinningLine
     /// by suit, not by slot, and columns are sorted, so positions that differ only in which
     /// empty slot a pile went to count as the same.
     /// </summary>
-    private static string Key(GameState state)
+    internal static string Key(GameState state)
     {
         static char C(Card c) => (char)('A' + (int)c.Suit * 13 + (int)c.Rank - 1);
 

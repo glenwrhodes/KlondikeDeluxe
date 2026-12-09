@@ -67,6 +67,12 @@ public static class HeadlessModes
             if (CheckUndo(game) is { } undoProblem)
                 return Fail(undoProblem);
 
+            var hintTimer = System.Diagnostics.Stopwatch.StartNew();
+            Hint.Find(game);
+            long hintMs = hintTimer.ElapsedMilliseconds;
+            if (CheckHint(game) is { } hintProblem)
+                return Fail(hintProblem);
+
             var scripts = new List<string>();
             foreach (var name in FrameScripts.Names)
             {
@@ -82,6 +88,7 @@ public static class HeadlessModes
                 $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home; " +
                 $"stock clicks through all {game.Stock.Count} cards and turns the waste back over; " +
                 $"double-clicking the last king up shows the win; UNDO takes a draw back; " +
+                $"HINT lights a legal move (found in {hintMs} ms) and says when there are none; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
             return 0;
         }
@@ -261,6 +268,87 @@ public static class HeadlessModes
             return "the stock does not show a card back after undoing the draw";
         if (view.CanUndo) return "UNDO is still offered with every move taken back";
         return null;
+    }
+
+    /// <summary>
+    /// Clicks HINT on the deal and checks a legal move glows gold, and that the glow goes
+    /// when a card is touched. Then, in a position where nothing can move, checks HINT shows
+    /// "no moves left" instead. Returns a problem description, or null if all is well.
+    /// </summary>
+    private static string? CheckHint(GameState game)
+    {
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock };
+        var layout = new TableLayout(new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight));
+        OffscreenRenderer.Render(view);
+        var button = layout.HintButtonRect;
+        var press = new Point(button.X + button.Width / 2, button.Y + button.Height / 2);
+
+        view.PointerDown(press);
+        view.PointerUp(press);
+        clock.Now = 0.8;   // a full pulse in: at its brightest
+        if (view.CurrentHint is not { } hint) return "HINT showed nothing on a fresh deal";
+        if (!Rules.IsLegal(game, hint)) return $"HINT suggested an illegal move, {hint}";
+
+        // The glow's crisp line runs just outside the top edge of the card (or run) to move.
+        var source = hint.From.Kind == PileKind.Tableau
+            ? layout.TableauCardRects(hint.From.Index, game.Tableau[hint.From.Index])[^hint.Count]
+            : layout.TopCardRect(game, hint.From);
+        double u = layout.CardWidth / 160;
+        var onGlow = new Point(source.X + source.Width / 2, source.Y - 5 * u);
+        var glow = ReadPixel(Snapshot(view), onGlow);
+        if (!(glow.R > 190 && glow.G > 160 && glow.B < 150)) return $"the hinted card does not glow gold (got {glow})";
+
+        view.PointerDown(new Point(12, 12));   // bare felt
+        view.PointerUp(new Point(12, 12));
+        if (view.CurrentHint is not null) return "the hint kept glowing after a press on the table";
+        if (!IsFelt(ReadPixel(Snapshot(view), onGlow))) return "the hint glow did not go away";
+
+        // Nothing can move: 5♥ and 9♣ have nowhere to go, nor has the stock's 3♦.
+        static ImmutableList<TableauCard> Column(Card hidden, Card top) =>
+            [new TableauCard(hidden, FaceUp: false), new TableauCard(top, FaceUp: true)];
+        var stuck = new GameState(0, [new Card(Rank.Three, Suit.Diamonds)], [],
+            Enumerable.Repeat(ImmutableList<Card>.Empty, GameState.FoundationCount).ToImmutableArray(),
+            Enumerable.Range(0, GameState.TableauColumns).Select(c => c switch
+            {
+                0 => Column(new Card(Rank.Ace, Suit.Spades), new Card(Rank.Five, Suit.Hearts)),
+                1 => Column(new Card(Rank.Two, Suit.Spades), new Card(Rank.Nine, Suit.Clubs)),
+                _ => ImmutableList<TableauCard>.Empty,
+            }).ToImmutableArray());
+        view.State = stuck;
+        clock.Now = 1;
+        view.PointerDown(press);
+        view.PointerUp(press);
+        clock.Now = 1.4;
+        if (!view.ShowingNoMoves) return "HINT did not say \"no moves left\" in a position where nothing can move";
+        var plaque = layout.MessageRect;
+        if (!IsNavy(ReadPixel(Snapshot(view), new Point(plaque.X + plaque.Width * 0.04, plaque.Y + plaque.Height / 2))))
+            return "no \"no moves left\" plaque on the table";
+
+        // As in the window: the search runs in the background and the glow arrives when it is done.
+        var windowed = new TableView { State = game, Clock = new ManualClock(), FindHintsInBackground = true };
+        OffscreenRenderer.Render(windowed);
+        windowed.PointerDown(press);
+        windowed.PointerUp(press);
+        if (!PumpUntil(() => windowed.CurrentHint is not null, seconds: 10))
+            return "a hint searched for in the background never showed";
+        if (windowed.CurrentHint != hint) return $"the background search hinted {windowed.CurrentHint}, not {hint}";
+        return null;
+    }
+
+    /// <summary>Lets the dispatcher run queued work (like a finished background search) until <paramref name="done"/>, or time runs out.</summary>
+    private static bool PumpUntil(Func<bool> done, double seconds)
+    {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        while (!done() && timer.Elapsed.TotalSeconds < seconds)
+        {
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            System.Windows.Threading.Dispatcher.CurrentDispatcher.BeginInvoke(
+                System.Windows.Threading.DispatcherPriority.Background, () => frame.Continue = false);
+            System.Windows.Threading.Dispatcher.PushFrame(frame);
+            System.Threading.Thread.Sleep(5);
+        }
+        return done();
     }
 
     /// <summary>

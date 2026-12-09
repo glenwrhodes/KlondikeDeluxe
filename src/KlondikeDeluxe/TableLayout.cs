@@ -51,6 +51,17 @@ public sealed class TableLayout
     }
 
     public Rect UndoButtonRect => ButtonRect(0);
+    public Rect HintButtonRect => ButtonRect(1);
+
+    /// <summary>A plaque for short messages ("NO MOVES LEFT"), centred low on the table.</summary>
+    public Rect MessageRect
+    {
+        get
+        {
+            double width = CardWidth * 3.2, height = CardWidth * 0.42;
+            return new Rect((TableSize.Width - width) / 2, TableSize.Height * 0.86 - height / 2, width, height);
+        }
+    }
 
     public Rect StockRect => SlotAt(0, _topY);
     public Rect WasteRect => SlotAt(1, _topY);

@@ -10,15 +10,21 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Title = $"Klondike Deluxe — Game #{game.Seed}";
+        Table.FindHintsInBackground = true;
         Table.State = game;
     }
 
-    /// <summary>Ctrl+Z takes back the last move, the same as the UNDO button.</summary>
+    /// <summary>Ctrl+Z takes back the last move, the same as the UNDO button; H shows a hint, the same as HINT.</summary>
     protected override void OnPreviewKeyDown(KeyEventArgs e)
     {
         if (e.Key == Key.Z && Keyboard.Modifiers == ModifierKeys.Control)
         {
             Table.Undo();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.H && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            Table.ShowHint();
             e.Handled = true;
         }
         base.OnPreviewKeyDown(e);

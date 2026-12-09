@@ -40,6 +40,7 @@ public static class FrameScripts
         ["game"] = new(GameDemo, Suits: state => WinningLine.Find(state) is not null,
                        Prefers: state => WinningLine.Find(state) is { Count: <= MaxGameMoves }),
         ["undo"] = new(UndoDemo, Suits: state => UndoSetup(state) is not null),
+        ["hint"] = new(HintDemo, Suits: state => HintPlan(state) is not null, Prefers: state => HintPlan(state, varied: true) is not null),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -166,8 +167,6 @@ public static class FrameScripts
         var line = WinningLine.Find(state)
             ?? throw new InvalidOperationException("No winning line found quickly for this deal; try another --seed, or leave --seed out.");
         var events = new List<PointerEvent>();
-        var stock = layout.StockRect;
-        var stockClick = new Point(stock.X + stock.Width * 0.5, stock.Y + stock.Height * 0.55);
         const double Beat = 0.08;   // a breath between one move finishing and the next starting
 
         var current = state;
@@ -175,35 +174,91 @@ public static class FrameScripts
         for (int i = 0; i < line.Count; i++)
         {
             var move = line[i];
-            bool uncovers = Rules.Uncovers(current, move);
-
-            if (move.From.Kind == PileKind.Stock || move.To.Kind == PileKind.Stock)
+            if (move == Move.Draw && i + 1 < line.Count && line[i + 1] == Move.Draw)
             {
                 // Run of draws: click on as soon as the last card is clear of the stock; let the last one land.
-                AddClick(events, t, stockClick);
-                bool anotherDraw = i + 1 < line.Count && line[i + 1] == Move.Draw && move == Move.Draw;
-                t += anotherDraw ? 0.3 : TableView.DealSeconds + Beat;
-            }
-            else if (move.To.Kind == PileKind.Foundation)
-            {
-                var card = layout.TopCardRect(current, move.From);
-                double second = AddDoubleClick(events, t, new Point(card.X + card.Width * 0.5, card.Y + card.Height * 0.55));
-                double flip = uncovers ? DragController.SendSeconds * 0.5 + TableView.FlipSeconds : 0;
-                t = second + Math.Max(DragController.SendSeconds, flip) + Beat;
+                AddClick(events, t, StockClick(layout));
+                t += 0.3;
             }
             else
-            {
-                var (grab, drop) = GrabAndDrop(current, move, layout);
-                double seconds = 0.35 + 0.35 * (drop - grab).Length / layout.TableSize.Width;
-                double released = AddDrag(events, t, Arc(grab, drop, layout), seconds);
-                double flip = uncovers ? TableView.FlipDelay + TableView.FlipSeconds : 0;
-                t = released + Math.Max(DragController.SettleSeconds, flip) + Beat;
-            }
+                t = AddPlay(events, t, current, move, layout, Beat);
             current = Rules.Apply(current, move);
         }
 
         // Hold on the win banner for a few seconds.
         return new FrameScript("game", t + 3.0, events, Expected: current);
+    }
+
+    /// <summary>
+    /// Three times over: press HINT, watch the glow, then make the move it shows.
+    /// </summary>
+    private static FrameScript HintDemo(GameState state, TableLayout layout)
+    {
+        var hints = HintPlan(state)
+            ?? throw new InvalidOperationException("This deal doesn't have three hints in a row; try another --seed, or leave --seed out.");
+        var events = new List<PointerEvent>();
+        var button = layout.HintButtonRect;
+        var press = new Point(button.X + button.Width * 0.5, button.Y + button.Height * 0.5);
+
+        var current = state;
+        double t = 0.6;
+        foreach (var hint in hints)
+        {
+            AddClick(events, t, press);
+            t = AddPlay(events, t + 1.8, current, hint, layout, beat: 0.9);
+            current = Rules.Apply(current, hint);
+        }
+        return new FrameScript("hint", t + 0.4, events, Expected: current);
+    }
+
+    /// <summary>
+    /// The first three hints in this deal, each played in turn. Null if the hints run out first.
+    /// When <paramref name="varied"/> is set, also null unless none of them is a draw and at
+    /// least one moves cards between columns, so the film shows more than clicks on the stock.
+    /// </summary>
+    private static List<Move>? HintPlan(GameState state, bool varied = false)
+    {
+        var hints = new List<Move>();
+        for (int i = 0; i < 3; i++)
+        {
+            if (Hint.Find(state) is not { } hint) return null;
+            hints.Add(hint);
+            state = Rules.Apply(state, hint);
+        }
+        if (varied && (hints.Any(m => m.From.Kind == PileKind.Stock || m.To.Kind == PileKind.Stock)
+                       || !hints.Any(m => m.From.Kind == PileKind.Tableau && m.To.Kind == PileKind.Tableau)))
+            return null;
+        return hints;
+    }
+
+    private static Point StockClick(TableLayout layout) =>
+        new(layout.StockRect.X + layout.StockRect.Width * 0.5, layout.StockRect.Y + layout.StockRect.Height * 0.55);
+
+    /// <summary>
+    /// Make one move the way a player would: a click on the stock to draw or turn the waste
+    /// over, a double-click to send a card up, a drag for anything else. Returns the time once
+    /// it has finished moving (and any card it uncovered has turned over), plus <paramref name="beat"/>.
+    /// </summary>
+    private static double AddPlay(List<PointerEvent> events, double t, GameState state, Move move, TableLayout layout, double beat)
+    {
+        bool uncovers = Rules.Uncovers(state, move);
+        if (move.From.Kind == PileKind.Stock || move.To.Kind == PileKind.Stock)
+        {
+            AddClick(events, t, StockClick(layout));
+            return t + TableView.DealSeconds + beat;
+        }
+        if (move.To.Kind == PileKind.Foundation)
+        {
+            var card = layout.TopCardRect(state, move.From);
+            double second = AddDoubleClick(events, t, new Point(card.X + card.Width * 0.5, card.Y + card.Height * 0.55));
+            double flip = uncovers ? DragController.SendSeconds * 0.5 + TableView.FlipSeconds : 0;
+            return second + Math.Max(DragController.SendSeconds, flip) + beat;
+        }
+        var (grab, drop) = GrabAndDrop(state, move, layout);
+        double seconds = 0.35 + 0.35 * (drop - grab).Length / layout.TableSize.Width;
+        double released = AddDrag(events, t, Arc(grab, drop, layout), seconds);
+        double settle = uncovers ? TableView.FlipDelay + TableView.FlipSeconds : 0;
+        return released + Math.Max(DragController.SettleSeconds, settle) + beat;
     }
 
     /// <summary>

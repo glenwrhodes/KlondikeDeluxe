@@ -29,6 +29,9 @@ public sealed class TableView : FrameworkElement
     /// <summary>How long a button stays lit after it is pressed.</summary>
     public const double ButtonFlashSeconds = 0.25;
 
+    /// <summary>How long a hint glows (or "no moves left" shows), unless a card is touched first.</summary>
+    public const double HintSeconds = 2.4;
+
     /// <summary>
     /// A card in a column turning over, starting at <see cref="StartsAt"/>: face up when it is
     /// uncovered, face down again when that move is undone. <see cref="Depth"/> is how many
@@ -50,7 +53,9 @@ public sealed class TableView : FrameworkElement
     private readonly List<CardFlip> _flips = new();
     private readonly List<CardFlight> _flights = new();
     private (double Time, Point At)? _lastPress;
-    private double _undoFlashAt = double.NegativeInfinity;
+    private double _undoFlashAt = double.NegativeInfinity, _hintFlashAt = double.NegativeInfinity;
+    private Move? _hint;
+    private double _hintAt = double.NegativeInfinity;
     private bool _ticking;
 
     /// <summary>
@@ -67,6 +72,7 @@ public sealed class TableView : FrameworkElement
             _drag.Stop();
             _flips.Clear();
             _flights.Clear();
+            _hintAt = double.NegativeInfinity;
             InvalidateVisual();
         }
     }
@@ -74,8 +80,67 @@ public sealed class TableView : FrameworkElement
     /// <summary>True if there is a move to take back.</summary>
     public bool CanUndo => _history?.CanUndo ?? false;
 
-    /// <summary>Play a legal move, remembering it so it can be undone.</summary>
-    private GameState Play(Move move) => _state = _history!.Play(move);
+    /// <summary>True until the game is won: there may be a hint to give.</summary>
+    public bool CanHint => _state is not null && !Rules.IsWon(_state);
+
+    /// <summary>The move the hint is showing right now, if any.</summary>
+    public Move? CurrentHint => HintShowing ? _hint : null;
+
+    /// <summary>True while "no moves left" is showing.</summary>
+    public bool ShowingNoMoves => HintShowing && _hint is null;
+
+    private bool HintShowing => Clock.Now < _hintAt + HintSeconds;
+
+    /// <summary>Play a legal move, remembering it so it can be undone. Ends any hint.</summary>
+    private GameState Play(Move move)
+    {
+        _hintAt = double.NegativeInfinity;
+        return _state = _history!.Play(move);
+    }
+
+    /// <summary>
+    /// Light up a move worth making (see <see cref="Hint"/>): the card or run to move and
+    /// where it should go glow gold for a couple of seconds. If nothing helps, "no moves
+    /// left" shows instead. Returns true if there was a move to show.
+    /// </summary>
+    public bool ShowHint()
+    {
+        if (!CanHint || _drag.IsHeld) return false;
+        _hintFlashAt = Clock.Now;
+        var asked = _state!;
+        int ticket = ++_hintTicket;
+
+        if (FindHintsInBackground)
+        {
+            Redraw();   // light the button now; the glow follows when the search is done
+            Task.Run(() => Hint.Find(asked)).ContinueWith(found =>
+            {
+                // Only if nothing has changed since it was asked for.
+                if (ticket == _hintTicket && _state == asked)
+                    BeginHint(found.Result);
+            }, TaskScheduler.FromCurrentSynchronizationContext());
+            return true;
+        }
+
+        BeginHint(Hint.Find(asked));
+        return _hint is not null;
+    }
+
+    private void BeginHint(Move? hint)
+    {
+        _hint = hint;
+        _hintAt = Clock.Now;
+        Redraw();
+    }
+
+    private int _hintTicket;
+
+    /// <summary>
+    /// When set (in the window), the hint search runs off the UI thread, so a deal it can't
+    /// solve quickly never freezes the table. Offscreen it runs straight away, so a recording
+    /// shows the glow on the exact frame the button was pressed.
+    /// </summary>
+    public bool FindHintsInBackground { get; set; }
 
     /// <summary>Animation time source. Real time by default; frame recording swaps in a manual clock.</summary>
     public IClock Clock { get; set; } = new SystemClock();
@@ -88,7 +153,8 @@ public sealed class TableView : FrameworkElement
             double now = Clock.Now;
             _flips.RemoveAll(f => now >= f.StartsAt + FlipSeconds);
             _flights.RemoveAll(f => now >= f.StartsAt + DealSeconds);
-            return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0 || now < _undoFlashAt + ButtonFlashSeconds;
+            return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0
+                || now < Math.Max(_undoFlashAt, _hintFlashAt) + ButtonFlashSeconds || now < _hintAt + HintSeconds;
         }
     }
 
@@ -106,10 +172,11 @@ public sealed class TableView : FrameworkElement
     // ---- Input: the mouse handlers below and the frame scripts both call these. ----
 
     /// <summary>
-    /// A press on the UNDO button takes back the last move. A press on the stock draws a card
-    /// (or, once the stock is empty, turns the waste back over). A press on the waste card, a
-    /// foundation card or a face-up tableau card picks it up. A second press on a top card
-    /// soon after the first (a double-click) sends it up to a foundation if it fits one.
+    /// A press on the UNDO button takes back the last move; on HINT, shows a hint. A press on
+    /// the stock draws a card (or, once the stock is empty, turns the waste back over). A press
+    /// on the waste card, a foundation card or a face-up tableau card picks it up. A second
+    /// press on a top card soon after the first (a double-click) sends it up to a foundation
+    /// if it fits one. Any press on the table ends a hint that is showing.
     /// </summary>
     public void PointerDown(Point p)
     {
@@ -122,6 +189,17 @@ public sealed class TableView : FrameworkElement
             _lastPress = null;
             Undo();
             return;
+        }
+        if (layout.HintButtonRect.Contains(p))
+        {
+            _lastPress = null;
+            ShowHint();
+            return;
+        }
+        if (HintShowing)
+        {
+            _hintAt = double.NegativeInfinity;
+            InvalidateVisual();
         }
 
         bool doubleClick = _lastPress is { } last && now - last.Time <= DoubleClickSeconds && (p - last.At).Length <= DoubleClickSlop;
@@ -204,6 +282,7 @@ public sealed class TableView : FrameworkElement
         var before = _history.Current;
         _flips.Clear();
         _flights.Clear();
+        _hintAt = double.NegativeInfinity;
 
         if (move.From.Kind == PileKind.Stock)
         {
@@ -429,6 +508,7 @@ public sealed class TableView : FrameworkElement
             DrawStatic(dc, layout, hidden);
 
         DrawButton(dc, layout.UndoButtonRect, "UNDO", CanUndo, flash: 1 - (now - _undoFlashAt) / ButtonFlashSeconds);
+        DrawButton(dc, layout.HintButtonRect, "HINT", CanHint, flash: 1 - (now - _hintFlashAt) / ButtonFlashSeconds);
 
         foreach (var flip in _flips)
         {
@@ -450,12 +530,74 @@ public sealed class TableView : FrameworkElement
             DrawTurning(dc, flight.Card, rect, e, endsFaceUp: flight.To == PileKind.Waste);
         }
 
+        if (HintShowing)
+        {
+            // Fade in quickly, pulse, fade out at the end.
+            double age = now - _hintAt;
+            double fade = Math.Min(Easing.Clamp01(age / 0.15), Easing.Clamp01((HintSeconds - age) / 0.35));
+            if (_hint is { } hint)
+            {
+                double pulse = 0.7 + 0.3 * Math.Cos(2 * Math.PI * age / 0.8);
+                foreach (var rect in HintRects(layout, hint))
+                    DrawGlow(dc, rect, layout.CardWidth, fade * pulse);
+            }
+            else
+            {
+                dc.PushOpacity(fade);
+                DrawButton(dc, layout.MessageRect, "NO MOVES LEFT", enabled: true, flash: 0);
+                dc.Pop();
+            }
+        }
+
         if (moving is { } m)
             for (int i = 0; i < m.Rects.Length; i++)
                 DrawLifted(dc, _drag.Cards[i], m.Rects[i], m.Lift);
 
         if (Rules.IsWon(_state) && !_drag.IsActive)
             DrawWinBanner(dc);
+    }
+
+    /// <summary>
+    /// What a hint lights up: the card or run to move (or the stock, to draw or turn the waste
+    /// back over), and the top of the pile it should go on.
+    /// </summary>
+    private IEnumerable<Rect> HintRects(TableLayout layout, Move hint)
+    {
+        if (hint.From.Kind == PileKind.Stock || hint.To.Kind == PileKind.Stock)
+        {
+            yield return layout.StockRect;
+            yield break;
+        }
+
+        if (hint.From.Kind == PileKind.Tableau)
+        {
+            var rects = layout.TableauCardRects(hint.From.Index, _state!.Tableau[hint.From.Index]);
+            var run = rects[^hint.Count];
+            run.Union(rects[^1]);
+            yield return run;
+        }
+        else
+            yield return layout.TopCardRect(_state!, hint.From);
+
+        yield return layout.TopCardRect(_state!, hint.To);
+    }
+
+    private static readonly Color GlowColor = Color.FromRgb(0xF6, 0xDC, 0x7E);
+
+    /// <summary>
+    /// A gold glow around a card or run: a crisp line with two soft halos outside it.
+    /// <paramref name="strength"/> 0..1 fades the whole glow.
+    /// </summary>
+    private static void DrawGlow(DrawingContext dc, Rect rect, double cardWidth, double strength)
+    {
+        double u = cardWidth / 160;
+        rect.Inflate(5 * u, 5 * u);
+        double radius = 12 * u;
+        foreach (var (thickness, alpha) in new[] { (18 * u, 0.16), (9 * u, 0.32), (2.6 * u, 1.0) })
+        {
+            var pen = new Pen(Deco.Solid(Color.FromArgb((byte)(255 * alpha * Easing.Clamp01(strength)), GlowColor.R, GlowColor.G, GlowColor.B)), thickness);
+            dc.DrawRoundedRectangle(null, pen, rect, radius, radius);
+        }
     }
 
     /// <summary>For now, a simple panel across the middle of the table: navy, gold-framed, "YOU WIN".</summary>
