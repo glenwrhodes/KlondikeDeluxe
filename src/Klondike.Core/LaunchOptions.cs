@@ -14,8 +14,9 @@ public enum LaunchMode
 /// <summary>
 /// Parsed command line. Kept free of WPF so it can be unit-tested.
 /// <see cref="Scale"/> multiplies the 1920x1080 frame resolution (2 = 3840x2160).
+/// <see cref="Seed"/> picks the deal; null means "choose one" (random when playing).
 /// </summary>
-public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = null, int Scale = 1)
+public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = null, int Scale = 1, int? Seed = null)
 {
     public const int MaxScale = 4;
 
@@ -24,6 +25,7 @@ public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = nu
         var mode = LaunchMode.Play;
         string? framesDir = null;
         int scale = 1;
+        int? seed = null;
 
         for (int i = 0; i < args.Count; i++)
         {
@@ -43,6 +45,12 @@ public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = nu
                         throw new ArgumentException($"--scale needs a whole number from 1 to {MaxScale}");
                     i++;
                     break;
+                case "--seed":
+                    if (i + 1 >= args.Count || !int.TryParse(args[i + 1], out int s) || s < 0)
+                        throw new ArgumentException("--seed needs a whole number, 0 or more");
+                    seed = s;
+                    i++;
+                    break;
                 default:
                     throw new ArgumentException($"Unknown argument: {args[i]}");
             }
@@ -51,7 +59,7 @@ public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = nu
         if (scale != 1 && mode != LaunchMode.Frames)
             throw new ArgumentException("--scale only applies to --frames");
 
-        return new LaunchOptions(mode, framesDir, scale);
+        return new LaunchOptions(mode, framesDir, scale, seed);
     }
 
     private static LaunchMode SetMode(LaunchMode current, LaunchMode requested) =>

@@ -25,6 +25,14 @@ public class LaunchOptionsTests
     public void Frames_TakesScale() =>
         Assert.Equal(2, LaunchOptions.Parse(["--frames", "out", "--scale", "2"]).Scale);
 
+    [Fact]
+    public void Seed_IsOptional()
+    {
+        Assert.Null(LaunchOptions.Parse(["--frames", "out"]).Seed);
+        Assert.Equal(42, LaunchOptions.Parse(["--frames", "out", "--seed", "42"]).Seed);
+        Assert.Equal(7, LaunchOptions.Parse(["--seed", "7"]).Seed);
+    }
+
     [Theory]
     [InlineData("--frames")]
     [InlineData("--frames", "--check")]
@@ -34,6 +42,9 @@ public class LaunchOptionsTests
     [InlineData("--frames", "x", "--scale", "9")]
     [InlineData("--frames", "x", "--scale")]
     [InlineData("--check", "--scale", "2")]
+    [InlineData("--frames", "x", "--seed")]
+    [InlineData("--frames", "x", "--seed", "-1")]
+    [InlineData("--frames", "x", "--seed", "abc")]
     public void BadArguments_Throw(params string[] args) =>
         Assert.Throws<ArgumentException>(() => LaunchOptions.Parse(args));
 }

@@ -1,0 +1,72 @@
+using System.Windows;
+using Klondike.Core;
+
+namespace KlondikeDeluxe;
+
+/// <summary>
+/// Where every pile goes on a table of a given size. Classic Klondike arrangement:
+/// stock, waste, a gap, then four foundations across the top; seven tableau columns below.
+/// </summary>
+public sealed class TableLayout
+{
+    // Proportions of the table and of a card.
+    private const double CardHeightOfTable = 0.21;   // card height as a share of table height
+    private const double MaxBoardWidth = 0.8;        // board never wider than this share of the table
+    private const double ColumnGap = 0.22;           // gap between columns, in card widths
+    private const double TopMargin = 0.045;          // of table height
+    private const double RowGap = 0.065;             // between top row and tableau, of table height
+    private const double BottomMargin = 0.03;        // of table height
+    private const double FaceDownFan = 0.1;          // vertical step after a face-down card, in card heights
+    private const double FaceUpFan = 0.25;           // ... after a face-up card: enough to show the corner index
+
+    public Size TableSize { get; }
+    public double CardWidth { get; }
+    public double CardHeight { get; }
+    private readonly double _left, _pitch, _topY, _tableauY;
+
+    public TableLayout(Size tableSize)
+    {
+        TableSize = tableSize;
+        double widthUnits = GameState.TableauColumns + (GameState.TableauColumns - 1) * ColumnGap;
+        CardWidth = Math.Min(tableSize.Height * CardHeightOfTable * CardPainter.AspectRatio,
+                             tableSize.Width * MaxBoardWidth / widthUnits);
+        CardHeight = CardWidth / CardPainter.AspectRatio;
+
+        _pitch = CardWidth * (1 + ColumnGap);
+        _left = (tableSize.Width - widthUnits * CardWidth) / 2;
+        _topY = tableSize.Height * TopMargin;
+        _tableauY = _topY + CardHeight + tableSize.Height * RowGap;
+    }
+
+    public Rect StockRect => SlotAt(0, _topY);
+    public Rect WasteRect => SlotAt(1, _topY);
+    public Rect FoundationRect(int index) => SlotAt(3 + index, _topY);
+    public Rect TableauSlotRect(int column) => SlotAt(column, _tableauY);
+
+    /// <summary>
+    /// Rectangle of each card in a tableau column, top to bottom. Face-down cards fan less
+    /// than face-up ones; if a long column would run off the table, the fan is squeezed.
+    /// </summary>
+    public IReadOnlyList<Rect> TableauCardRects(int column, IReadOnlyList<TableauCard> cards)
+    {
+        var steps = new double[cards.Count];
+        for (int i = 0; i + 1 < cards.Count; i++)
+            steps[i] = CardHeight * (cards[i].FaceUp ? FaceUpFan : FaceDownFan);
+
+        double room = TableSize.Height * (1 - BottomMargin) - _tableauY - CardHeight;
+        double needed = steps.Sum();
+        double squeeze = needed > room && needed > 0 ? room / needed : 1;
+
+        var slot = TableauSlotRect(column);
+        var rects = new Rect[cards.Count];
+        double y = slot.Y;
+        for (int i = 0; i < cards.Count; i++)
+        {
+            rects[i] = new Rect(slot.X, y, CardWidth, CardHeight);
+            y += steps[i] * squeeze;
+        }
+        return rects;
+    }
+
+    private Rect SlotAt(int column, double y) => new(_left + column * _pitch, y, CardWidth, CardHeight);
+}

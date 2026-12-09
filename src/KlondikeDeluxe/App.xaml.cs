@@ -28,14 +28,16 @@ public partial class App : Application
         switch (options.Mode)
         {
             case LaunchMode.Check:
-                ExitWith(HeadlessModes.RunCheck());
+                ExitWith(HeadlessModes.RunCheck(options.Seed ?? HeadlessModes.DefaultSeed));
                 break;
             case LaunchMode.Frames:
-                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!, options.Scale));
+                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!, options.Scale, options.Seed ?? HeadlessModes.DefaultSeed));
                 break;
             default:
+                // Playing without --seed gets a fresh random deal each time.
+                int seed = options.Seed ?? Random.Shared.Next(1, 1_000_000);
                 ShutdownMode = ShutdownMode.OnMainWindowClose;
-                MainWindow = new MainWindow();
+                MainWindow = new MainWindow(GameState.Deal(seed));
                 MainWindow.Show();
                 break;
         }

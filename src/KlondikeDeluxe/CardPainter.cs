@@ -5,6 +5,9 @@ using static KlondikeDeluxe.Deco;
 
 namespace KlondikeDeluxe;
 
+/// <summary>Which kind of empty pile an outline marks.</summary>
+public enum SlotKind { Stock, Waste, Foundation, Tableau }
+
 /// <summary>
 /// Draws art-deco cards. Everything is laid out in a fixed 250 x 350 design
 /// space and scaled to the target rectangle, so line weights and detail stay in
@@ -82,6 +85,37 @@ public static class CardPainter
         PushDesignSpace(dc, target);
         DrawShadow(dc);
         CardBackPainter.Draw(dc);
+        dc.Pop();
+    }
+
+    private static readonly Brush SlotFill = Solid(Color.FromArgb(0x26, 0x00, 0x14, 0x08));
+    private static readonly Pen SlotEdge = Frozen(new Pen(Gold, 2.2));
+
+    /// <summary>
+    /// Outline of an empty pile: a darker inset in the felt with a soft gold rule.
+    /// Foundations also carry a faint sunburst ring, echoing the aces that start them.
+    /// </summary>
+    public static void DrawSlot(DrawingContext dc, Rect target, SlotKind kind)
+    {
+        PushDesignSpace(dc, target);
+        var bounds = CardBounds;
+        bounds.Inflate(-2, -2);
+        dc.DrawRoundedRectangle(SlotFill, null, bounds, CornerRadius, CornerRadius);
+        dc.PushOpacity(0.55);
+        dc.DrawRoundedRectangle(null, SlotEdge, bounds, CornerRadius, CornerRadius);
+        dc.DrawGeometry(null, GoldLight, NotchedFrame(new Rect(14, 14, 222, 322)));
+        dc.Pop();
+
+        if (kind == SlotKind.Foundation)
+        {
+            dc.PushOpacity(0.22);
+            dc.DrawGeometry(Gold, null, Sunburst(Centre, 62, rays: 36));
+            dc.Pop();
+            dc.PushOpacity(0.5);
+            dc.DrawEllipse(null, GoldHeavy, Centre, 64, 64);
+            dc.DrawEllipse(null, GoldLight, Centre, 70, 70);
+            dc.Pop();
+        }
         dc.Pop();
     }
 
