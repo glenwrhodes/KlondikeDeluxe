@@ -25,7 +25,9 @@ public static class FrameScripts
 {
     public const int FramesPerSecond = 60;
 
-    private sealed record Entry(Func<GameState, TableLayout, FrameScript> Build, Func<GameState, bool>? Suits = null);
+    /// <param name="Suits">Can the script be performed in this deal? Null: in any deal.</param>
+    /// <param name="Prefers">Is this deal a good one to pick when no --seed is given? Null: any it suits.</param>
+    private sealed record Entry(Func<GameState, TableLayout, FrameScript> Build, Func<GameState, bool>? Suits = null, Func<GameState, bool>? Prefers = null);
 
     private static readonly Dictionary<string, Entry> Scripts = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -34,6 +36,9 @@ public static class FrameScripts
         ["run"] = new(RunDemo, Suits: state => RunSetup(state) is not null),
         ["stock"] = new(StockDemo, Suits: state => StockSetup(state) is not null),
         ["foundations"] = new(FoundationsDemo, Suits: state => FoundationPlan(state) is not null),
+        // Any deal it can win will do; without --seed, it picks one with a short game.
+        ["game"] = new(GameDemo, Suits: state => WinningLine.Find(state) is not null,
+                       Prefers: state => WinningLine.Find(state) is { Count: <= MaxGameMoves }),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -43,12 +48,12 @@ public static class FrameScripts
     public static FrameScript Build(string name, GameState state, TableLayout layout) => Scripts[name].Build(state, layout);
 
     /// <summary>
-    /// The deal a script plays when no --seed is given: the first game it can perform in,
-    /// or null if any deal will do.
+    /// The deal a script plays when no --seed is given: the first game it can perform in
+    /// (and prefers, if it has a preference), or null if any deal will do.
     /// </summary>
     public static int? PreferredSeed(string name) =>
-        Scripts[name].Suits is { } suits
-            ? Enumerable.Range(1, 10_000).First(seed => suits(GameState.Deal(seed)))
+        (Scripts[name].Prefers ?? Scripts[name].Suits) is { } prefers
+            ? Enumerable.Range(1, 10_000).First(seed => prefers(GameState.Deal(seed)))
             : null;
 
     /// <summary>Can this script be performed in this deal?</summary>
@@ -146,6 +151,58 @@ public static class FrameScripts
         double released = AddMove(events, start: lastClick + TableView.DealSeconds + 0.8, current, play, layout);
         var after = Rules.Apply(current, play);
         return new FrameScript("stock", released + DragController.SettleSeconds + 1.0, events, Expected: after);
+    }
+
+    /// <summary>The longest winning line the "game" script will play, so the whole game fits in about a minute and a half.</summary>
+    private const int MaxGameMoves = 110;
+
+    /// <summary>
+    /// A whole game from the deal to the win, at a brisk pace: stock clicks for draws, a
+    /// double-click for every card that goes up, and a drag for every other move.
+    /// </summary>
+    private static FrameScript GameDemo(GameState state, TableLayout layout)
+    {
+        var line = WinningLine.Find(state)
+            ?? throw new InvalidOperationException("No winning line found quickly for this deal; try another --seed, or leave --seed out.");
+        var events = new List<PointerEvent>();
+        var stock = layout.StockRect;
+        var stockClick = new Point(stock.X + stock.Width * 0.5, stock.Y + stock.Height * 0.55);
+        const double Beat = 0.08;   // a breath between one move finishing and the next starting
+
+        var current = state;
+        double t = 0.8;
+        for (int i = 0; i < line.Count; i++)
+        {
+            var move = line[i];
+            bool uncovers = Rules.Uncovers(current, move);
+
+            if (move.From.Kind == PileKind.Stock || move.To.Kind == PileKind.Stock)
+            {
+                // Run of draws: click on as soon as the last card is clear of the stock; let the last one land.
+                AddClick(events, t, stockClick);
+                bool anotherDraw = i + 1 < line.Count && line[i + 1] == Move.Draw && move == Move.Draw;
+                t += anotherDraw ? 0.3 : TableView.DealSeconds + Beat;
+            }
+            else if (move.To.Kind == PileKind.Foundation)
+            {
+                var card = layout.TopCardRect(current, move.From);
+                double second = AddDoubleClick(events, t, new Point(card.X + card.Width * 0.5, card.Y + card.Height * 0.55));
+                double flip = uncovers ? DragController.SendSeconds * 0.5 + TableView.FlipSeconds : 0;
+                t = second + Math.Max(DragController.SendSeconds, flip) + Beat;
+            }
+            else
+            {
+                var (grab, drop) = GrabAndDrop(current, move, layout);
+                double seconds = 0.35 + 0.35 * (drop - grab).Length / layout.TableSize.Width;
+                double released = AddDrag(events, t, Arc(grab, drop, layout), seconds);
+                double flip = uncovers ? TableView.FlipDelay + TableView.FlipSeconds : 0;
+                t = released + Math.Max(DragController.SettleSeconds, flip) + Beat;
+            }
+            current = Rules.Apply(current, move);
+        }
+
+        // Hold on the win banner for a few seconds.
+        return new FrameScript("game", t + 3.0, events, Expected: current);
     }
 
     /// <summary>
@@ -307,18 +364,34 @@ public static class FrameScripts
     /// </summary>
     private static double AddMove(List<PointerEvent> events, double start, GameState state, Move move, TableLayout layout, double seconds = 1.3)
     {
-        bool fromColumn = move.From.Kind == PileKind.Tableau;
-        var source = fromColumn
-            ? layout.TableauCardRects(move.From.Index, state.Tableau[move.From.Index])[^move.Count]
-            : layout.TopCardRect(state, move.From);
+        var (grab, drop) = GrabAndDrop(state, move, layout);
+        return AddDrag(events, start, Arc(grab, drop, layout), seconds);
+    }
+
+    /// <summary>Where to press to pick up what <paramref name="move"/> moves, and where to let go of it.</summary>
+    private static (Point Grab, Point Drop) GrabAndDrop(GameState state, Move move, TableLayout layout)
+    {
+        Rect source;
+        double grabDepth = layout.CardHeight * 0.4;
+        if (move.From.Kind == PileKind.Tableau)
+        {
+            // Press within the strip of the card that shows above the next one, however tightly the column is fanned.
+            var rects = layout.TableauCardRects(move.From.Index, state.Tableau[move.From.Index]);
+            source = rects[^move.Count];
+            double strip = move.Count > 1 ? rects[^(move.Count - 1)].Y - source.Y : layout.CardHeight;
+            grabDepth = Math.Min(layout.CardHeight * 0.12, strip * 0.5);
+        }
+        else
+            source = layout.TopCardRect(state, move.From);
+
         var after = Rules.Apply(state, move);
         var landing = move.To.Kind == PileKind.Tableau
             ? layout.TableauCardRects(move.To.Index, after.Tableau[move.To.Index])[^move.Count]
             : layout.TopCardRect(after, move.To);
 
-        var grab = new Point(source.X + source.Width * 0.5, source.Y + layout.CardHeight * (fromColumn ? 0.12 : 0.4));
+        var grab = new Point(source.X + source.Width * 0.5, source.Y + grabDepth);
         var drop = grab + (landing.TopLeft - source.TopLeft) + new Vector(layout.CardWidth * 0.12, layout.CardHeight * 0.08);
-        return AddDrag(events, start, Arc(grab, drop, layout), seconds);
+        return (grab, drop);
     }
 
     /// <summary>
