@@ -31,6 +31,7 @@ public static class FrameScripts
     {
         ["drag"] = new(Drag),
         ["rules"] = new(RulesDemo, Suits: state => UncoveringMove(state) is not null),
+        ["run"] = new(RunDemo, Suits: state => RunSetup(state) is not null),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -85,14 +86,8 @@ public static class FrameScripts
         var after = Rules.Apply(state, legal);
         var events = new List<PointerEvent>();
 
-        // 1. Legal: carry the card over to its new column, letting go a little off its
-        //    final spot so it visibly settles into place.
-        int from = legal.From.Index, to = legal.To.Index;
-        var source = TopRect(layout, state, from);
-        var landing = TopRect(layout, after, to);
-        var grab = new Point(source.X + source.Width * 0.5, source.Y + source.Height * 0.3);
-        var drop = grab + (landing.TopLeft - source.TopLeft) + new Vector(layout.CardWidth * 0.12, layout.CardHeight * 0.08);
-        double released = AddDrag(events, start: 0.6, Arc(grab, drop, layout), seconds: 1.3);
+        // 1. Legal: carry the card over to its new column; it settles and uncovers a card.
+        double released = AddMove(events, start: 0.6, state, legal, layout);
         double afterFlip = released + TableView.FlipDelay + TableView.FlipSeconds;
 
         // 2. Illegal: in the new position, carry a card onto a column where it may not go.
@@ -103,6 +98,43 @@ public static class FrameScripts
         double released2 = AddDrag(events, start: afterFlip + 0.9, Arc(badGrab, badDrop, layout), seconds: 1.3);
 
         return new FrameScript("rules", released2 + DragController.SettleSeconds + 1.0, events, Expected: after);
+    }
+
+    /// <summary>
+    /// Build a run by moving one card onto another column, then pick the run up by its
+    /// bottom card and move it, whole, onto a third column.
+    /// </summary>
+    private static FrameScript RunDemo(GameState state, TableLayout layout)
+    {
+        var (build, runMove) = RunSetup(state)
+            ?? throw new InvalidOperationException("This deal has no way to build and move a run; try another --seed, or leave --seed out.");
+        var events = new List<PointerEvent>();
+
+        double built = AddMove(events, start: 0.6, state, build, layout);
+        var middle = Rules.Apply(state, build);
+        double pause = Rules.Uncovers(state, build) ? TableView.FlipDelay + TableView.FlipSeconds : DragController.SettleSeconds;
+
+        double moved = AddMove(events, start: built + pause + 0.8, middle, runMove, layout, seconds: 1.6);
+        var after = Rules.Apply(middle, runMove);
+        double end = moved + (Rules.Uncovers(middle, runMove) ? TableView.FlipDelay + TableView.FlipSeconds : DragController.SettleSeconds) + 1.0;
+        return new FrameScript("run", end, events, Expected: after);
+    }
+
+    /// <summary>
+    /// A single-card move that builds a run of two or more, followed by a legal move of
+    /// that whole run to another column. Prefers a second move that turns a card over.
+    /// </summary>
+    private static (Move Build, Move RunMove)? RunSetup(GameState state)
+    {
+        var options =
+            from build in Rules.LegalMoves(state)
+            where build.Count == 1
+            let middle = Rules.Apply(state, build)
+            from runMove in Rules.LegalMoves(middle)
+            where runMove.From == build.To && runMove.Count >= 2
+            orderby Rules.Uncovers(middle, runMove) descending
+            select (build, runMove);
+        return options.Cast<(Move, Move)?>().FirstOrDefault();
     }
 
     /// <summary>A legal move that turns over a face-down card, if this position has one.</summary>
@@ -126,6 +158,23 @@ public static class FrameScripts
 
     private static Rect TopRect(TableLayout layout, GameState state, int column) =>
         layout.TableauCardRects(column, state.Tableau[column])[^1];
+
+    /// <summary>
+    /// Perform a legal move by hand: press on the bottom card of what moves (near its top
+    /// edge, which shows even when cards lie over it), carry it along an arc and let go a
+    /// little off its final spot so it visibly settles. Returns the release time.
+    /// </summary>
+    private static double AddMove(List<PointerEvent> events, double start, GameState state, Move move, TableLayout layout, double seconds = 1.3)
+    {
+        int from = move.From.Index, to = move.To.Index;
+        var source = layout.TableauCardRects(from, state.Tableau[from])[^move.Count];
+        var after = Rules.Apply(state, move);
+        var landing = layout.TableauCardRects(to, after.Tableau[to])[^move.Count];
+
+        var grab = new Point(source.X + source.Width * 0.5, source.Y + layout.CardHeight * 0.12);
+        var drop = grab + (landing.TopLeft - source.TopLeft) + new Vector(layout.CardWidth * 0.12, layout.CardHeight * 0.08);
+        return AddDrag(events, start, Arc(grab, drop, layout), seconds);
+    }
 
     /// <summary>A path from <paramref name="a"/> to <paramref name="b"/> that bows upward, like a hand lifting a card across.</summary>
     private static Point[] Arc(Point a, Point b, TableLayout layout)

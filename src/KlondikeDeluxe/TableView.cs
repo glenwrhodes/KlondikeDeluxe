@@ -63,7 +63,7 @@ public sealed class TableView : FrameworkElement
     public int? StaticLayerScale { get; set; }
 
     private BitmapSource? _staticLayer;
-    private (GameState? State, int HiddenTops, Size Size, int Scale) _staticLayerKey;
+    private (GameState? State, long Hidden, Size Size, int Scale) _staticLayerKey;
 
     // ---- Input: the mouse handlers below and the frame scripts both call these. ----
 
@@ -84,9 +84,9 @@ public sealed class TableView : FrameworkElement
     }
 
     /// <summary>
-    /// Let go of the held card. If it was dropped on another column and the move is legal,
-    /// the move is made and the card settles there (turning over any card it uncovered);
-    /// otherwise it slides back where it came from.
+    /// Let go of the held card or run. If it was dropped on another column and the move is
+    /// legal, the move is made and the cards settle there (turning over any card they
+    /// uncovered); otherwise they slide back where they came from.
     /// </summary>
     public void PointerUp(Point p)
     {
@@ -98,7 +98,7 @@ public sealed class TableView : FrameworkElement
 
         if (layout.DropColumn(_drag.CardRectAt(p), _state) is int to && to != from)
         {
-            var move = Move.Tableau(from, to);
+            var move = Move.Tableau(from, to, _drag.Cards.Count);
             if (Rules.IsLegal(_state, move))
             {
                 bool uncovers = Rules.Uncovers(_state, move);
@@ -174,24 +174,26 @@ public sealed class TableView : FrameworkElement
         bool animating = IsAnimating; // also retires finished animations
 
         // Cards in motion are left out of the resting table and drawn on top of it.
-        (Rect Rect, double Lift)? moving = null;
-        int hiddenTops = 0;
+        // hidden[c] = how many cards to leave off the top of column c.
+        var hidden = new int[GameState.TableauColumns];
+        (Rect[] Rects, double Lift)? moving = null;
         if (animating && _drag.IsActive)
         {
-            int col = _drag.Column;
-            moving = _drag.Animate(now, layout.TableauCardRects(col, _state.Tableau[col])[^1]);
-            if (moving is not null) hiddenTops |= 1 << col;
+            int col = _drag.Column, count = _drag.Cards.Count;
+            var homes = layout.TableauCardRects(col, _state.Tableau[col]).TakeLast(count).ToArray();
+            moving = _drag.Animate(now, homes);
+            if (moving is not null) hidden[col] = count;
         }
 
         // A flip only plays while its card is still the top of its column.
         _flips.RemoveAll(f => _state.Tableau[f.Column] is var c && (c.IsEmpty || c[^1].Card != f.Card));
         foreach (var flip in _flips)
-            hiddenTops |= 1 << flip.Column;
+            hidden[flip.Column] = Math.Max(hidden[flip.Column], 1);
 
         if (StaticLayerScale is { } scale)
-            dc.DrawImage(StaticLayer(layout, hiddenTops, scale), new Rect(RenderSize));
+            dc.DrawImage(StaticLayer(layout, hidden, scale), new Rect(RenderSize));
         else
-            DrawStatic(dc, layout, hiddenTops);
+            DrawStatic(dc, layout, hidden);
 
         foreach (var flip in _flips)
         {
@@ -199,12 +201,13 @@ public sealed class TableView : FrameworkElement
             DrawFlipping(dc, flip.Card, rect, (now - flip.StartsAt) / FlipSeconds);
         }
 
-        if (moving is { } m && _drag.Card is { } card)
-            DrawLifted(dc, card, m.Rect, m.Lift);
+        if (moving is { } m)
+            for (int i = 0; i < m.Rects.Length; i++)
+                DrawLifted(dc, _drag.Cards[i], m.Rects[i], m.Lift);
     }
 
-    /// <summary>Felt and every resting card. Columns flagged in <paramref name="hiddenTops"/> are drawn without their top card.</summary>
-    private void DrawStatic(DrawingContext dc, TableLayout layout, int hiddenTops)
+    /// <summary>Felt and every resting card, leaving <paramref name="hidden"/>[c] cards off the top of each column c.</summary>
+    private void DrawStatic(DrawingContext dc, TableLayout layout, int[] hidden)
     {
         Felt.Draw(dc, new Rect(RenderSize));
         DrawStock(dc, layout);
@@ -212,17 +215,22 @@ public sealed class TableView : FrameworkElement
         for (int i = 0; i < GameState.FoundationCount; i++)
             DrawPileTop(dc, layout.FoundationRect(i), _state.Foundations[i], SlotKind.Foundation);
         for (int col = 0; col < GameState.TableauColumns; col++)
-            DrawColumn(dc, layout, col, skipTop: (hiddenTops & (1 << col)) != 0);
+            DrawColumn(dc, layout, col, leaveOff: hidden[col]);
     }
 
-    private BitmapSource StaticLayer(TableLayout layout, int hiddenTops, int scale)
+    private BitmapSource StaticLayer(TableLayout layout, int[] hidden, int scale)
     {
-        var key = (_state, hiddenTops, RenderSize, scale);
+        // Pack the hidden counts (at most 19 per column) into one number for the cache key.
+        long packed = 0;
+        for (int col = 0; col < hidden.Length; col++)
+            packed |= (long)hidden[col] << (col * 5);
+
+        var key = (_state, packed, RenderSize, scale);
         if (_staticLayer is null || _staticLayerKey != key)
         {
             var visual = new DrawingVisual();
             using (var ldc = visual.RenderOpen())
-                DrawStatic(ldc, layout, hiddenTops);
+                DrawStatic(ldc, layout, hidden);
             var bmp = new RenderTargetBitmap((int)Math.Ceiling(RenderSize.Width * scale), (int)Math.Ceiling(RenderSize.Height * scale),
                 96.0 * scale, 96.0 * scale, PixelFormats.Pbgra32);
             bmp.Render(visual);
@@ -302,10 +310,10 @@ public sealed class TableView : FrameworkElement
             CardPainter.DrawFace(dc, pile[^1], slot);
     }
 
-    private void DrawColumn(DrawingContext dc, TableLayout layout, int col, bool skipTop)
+    private void DrawColumn(DrawingContext dc, TableLayout layout, int col, int leaveOff)
     {
         var cards = _state!.Tableau[col];
-        int count = skipTop ? cards.Count - 1 : cards.Count;
+        int count = cards.Count - leaveOff;
         if (count == 0)
         {
             CardPainter.DrawSlot(dc, layout.TableauSlotRect(col), SlotKind.Tableau);

@@ -1,8 +1,8 @@
 namespace Klondike.Core;
 
 /// <summary>
-/// What may be moved where, and what a move does. So far: the top card of one
-/// tableau column onto another.
+/// What may be moved where, and what a move does. So far: a card, or a run of
+/// face-up cards, from one tableau column onto another.
 /// </summary>
 public static class Rules
 {
@@ -16,13 +16,29 @@ public static class Rules
             ? card.Rank == Rank.King
             : column[^1].FaceUp && CanStack(card, column[^1].Card);
 
+    /// <summary>
+    /// Can the top <paramref name="count"/> cards of this column be picked up together?
+    /// They must all be face up and already built down in alternating colours.
+    /// </summary>
+    public static bool IsMovableRun(IReadOnlyList<TableauCard> column, int count)
+    {
+        if (count < 1 || count > column.Count) return false;
+        for (int i = column.Count - count; i < column.Count; i++)
+        {
+            if (!column[i].FaceUp) return false;
+            if (i > column.Count - count && !CanStack(column[i].Card, column[i - 1].Card)) return false;
+        }
+        return true;
+    }
+
     public static bool IsLegal(GameState state, Move move)
     {
         if (move.From.Kind != PileKind.Tableau || move.To.Kind != PileKind.Tableau) return false;
         if (!IsColumn(move.From.Index) || !IsColumn(move.To.Index) || move.From == move.To) return false;
 
         var from = state.Tableau[move.From.Index];
-        return from.Count > 0 && from[^1].FaceUp && CanPlaceOnTableau(from[^1].Card, state.Tableau[move.To.Index]);
+        // The bottom card of the run is the one that has to fit.
+        return IsMovableRun(from, move.Count) && CanPlaceOnTableau(from[^move.Count].Card, state.Tableau[move.To.Index]);
     }
 
     /// <summary>
@@ -35,14 +51,15 @@ public static class Rules
             throw new InvalidOperationException($"Illegal move {move}");
 
         var from = state.Tableau[move.From.Index];
-        var moving = from[^1];
-        var remaining = from.RemoveAt(from.Count - 1);
+        int keep = from.Count - move.Count;
+        var moving = from.GetRange(keep, move.Count);
+        var remaining = from.GetRange(0, keep);
         if (remaining.Count > 0 && !remaining[^1].FaceUp)
             remaining = remaining.SetItem(remaining.Count - 1, remaining[^1] with { FaceUp = true });
 
         var tableau = state.Tableau
             .SetItem(move.From.Index, remaining)
-            .SetItem(move.To.Index, state.Tableau[move.To.Index].Add(moving));
+            .SetItem(move.To.Index, state.Tableau[move.To.Index].AddRange(moving));
         return state with { Tableau = tableau };
     }
 
@@ -51,16 +68,17 @@ public static class Rules
     {
         if (move.From.Kind != PileKind.Tableau) return false;
         var from = state.Tableau[move.From.Index];
-        return from.Count >= 2 && !from[^2].FaceUp;
+        return from.Count > move.Count && !from[^(move.Count + 1)].FaceUp;
     }
 
-    /// <summary>Every legal move in this position.</summary>
+    /// <summary>Every legal move in this position, single cards and runs.</summary>
     public static IEnumerable<Move> LegalMoves(GameState state)
     {
         for (int from = 0; from < GameState.TableauColumns; from++)
-            for (int to = 0; to < GameState.TableauColumns; to++)
-                if (IsLegal(state, Move.Tableau(from, to)))
-                    yield return Move.Tableau(from, to);
+            for (int count = 1; IsMovableRun(state.Tableau[from], count); count++)
+                for (int to = 0; to < GameState.TableauColumns; to++)
+                    if (IsLegal(state, Move.Tableau(from, to, count)))
+                        yield return Move.Tableau(from, to, count);
     }
 
     private static bool IsColumn(int i) => i is >= 0 and < GameState.TableauColumns;

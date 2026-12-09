@@ -4,12 +4,12 @@ using Klondike.Core;
 namespace KlondikeDeluxe;
 
 /// <summary>
-/// Picking up and carrying a card. Fed only by <see cref="Press"/>, <see cref="Move"/> and
-/// <see cref="Release"/> with a timestamp, so the mouse and a recorded script drive it
-/// through exactly the same code.
+/// Picking up and carrying a card, or a run of cards. Fed only by <see cref="Press"/>,
+/// <see cref="Move"/> and <see cref="Release"/> with a timestamp, so the mouse and a
+/// recorded script drive it through exactly the same code.
 ///
-/// On release the caller decides which column the card now belongs to (its new column
-/// after a legal drop, its old one otherwise) and the card slides there.
+/// On release the caller decides which column the cards now belong to (their new column
+/// after a legal drop, their old one otherwise) and they slide there.
 /// </summary>
 public sealed class DragController
 {
@@ -19,20 +19,21 @@ public sealed class DragController
     private enum Phase { Idle, Held, Settling }
 
     private Phase _phase = Phase.Idle;
-    private Vector _grabOffset;      // pointer position minus the card's top-left corner
+    private Vector _grabOffset;               // pointer position minus the bottom card's top-left corner
+    private Vector[] _offsets = [];           // each card's top-left relative to the bottom card's, as fanned in the column
     private Size _cardSize;
     private Point _pointer;
     private double _pressedAt, _releasedAt;
     private Point _releaseTopLeft;
     private double _liftAtRelease;
 
-    /// <summary>The card being carried or settling.</summary>
-    public Card? Card { get; private set; }
+    /// <summary>The cards being carried or settling, bottom of the run first.</summary>
+    public IReadOnlyList<Card> Cards { get; private set; } = [];
 
-    /// <summary>The column the card belongs to: where it came from while held, where it is going while settling.</summary>
+    /// <summary>The column the cards belong to: where they came from while held, where they are going while settling.</summary>
     public int Column { get; private set; } = -1;
 
-    /// <summary>True while a card is held or settling, so the view knows to keep drawing frames.</summary>
+    /// <summary>True while cards are held or settling, so the view knows to keep drawing frames.</summary>
     public bool IsActive => _phase != Phase.Idle;
 
     public bool IsHeld => _phase == Phase.Held;
@@ -45,8 +46,8 @@ public sealed class DragController
     }
 
     /// <summary>
-    /// Pick up the top card of a column if <paramref name="p"/> is on it and it is face up.
-    /// Returns true if a card was picked up.
+    /// Pick up the face-up card under <paramref name="p"/> and every card on top of it,
+    /// if they form a run that may move together. Returns true if anything was picked up.
     /// </summary>
     public bool Press(Point p, double now, GameState state, TableLayout layout)
     {
@@ -56,19 +57,26 @@ public sealed class DragController
         for (int col = 0; col < GameState.TableauColumns; col++)
         {
             var cards = state.Tableau[col];
-            if (cards.IsEmpty || !cards[^1].FaceUp) continue;
+            if (cards.IsEmpty) continue;
+            var rects = layout.TableauCardRects(col, cards);
 
-            var top = layout.TableauCardRects(col, cards)[^1];
-            if (!top.Contains(p)) continue;
+            // Later cards lie on top, so the first hit from the top down is the one under the pointer.
+            for (int i = cards.Count - 1; i >= 0; i--)
+            {
+                if (!rects[i].Contains(p)) continue;
+                int count = cards.Count - i;
+                if (!Rules.IsMovableRun(cards, count)) return false;
 
-            Card = cards[^1].Card;
-            Column = col;
-            _grabOffset = p - top.TopLeft;
-            _cardSize = top.Size;
-            _pointer = p;
-            _pressedAt = now;
-            _phase = Phase.Held;
-            return true;
+                Cards = cards.Skip(i).Select(c => c.Card).ToArray();
+                _offsets = rects.Skip(i).Select(r => r.TopLeft - rects[i].TopLeft).ToArray();
+                Column = col;
+                _grabOffset = p - rects[i].TopLeft;
+                _cardSize = rects[i].Size;
+                _pointer = p;
+                _pressedAt = now;
+                _phase = Phase.Held;
+                return true;
+            }
         }
         return false;
     }
@@ -78,10 +86,10 @@ public sealed class DragController
         if (_phase == Phase.Held) _pointer = p;
     }
 
-    /// <summary>Where the held card would lie (on the table, before lifting) if let go at <paramref name="p"/>.</summary>
+    /// <summary>Where the bottom card of the run would lie (on the table, before lifting) if let go at <paramref name="p"/>.</summary>
     public Rect CardRectAt(Point p) => new(p - _grabOffset, _cardSize);
 
-    /// <summary>Let go: the card slides from where it was dropped to the top of <paramref name="settleColumn"/>.</summary>
+    /// <summary>Let go: the cards slide from where they were dropped onto the top of <paramref name="settleColumn"/>.</summary>
     public void Release(Point p, double now, int settleColumn)
     {
         if (_phase != Phase.Held) return;
@@ -94,24 +102,32 @@ public sealed class DragController
     }
 
     /// <summary>
-    /// Advances to <paramref name="now"/> and says where to draw the moving card and how
-    /// high it is lifted (0 on the table, 1 fully raised). <paramref name="home"/> is the
-    /// card's resting place in <see cref="Column"/>. Null when nothing is moving.
+    /// Advances to <paramref name="now"/> and says where to draw each moving card and how
+    /// high the run is lifted (0 on the table, 1 fully raised). <paramref name="homes"/> are
+    /// the cards' resting places at the top of <see cref="Column"/>. Null when nothing is moving.
     /// </summary>
-    public (Rect Rect, double Lift)? Animate(double now, Rect home)
+    public (Rect[] Rects, double Lift)? Animate(double now, IReadOnlyList<Rect> homes)
     {
         FinishIfDue(now);
         switch (_phase)
         {
             case Phase.Held:
-                return (new Rect(_pointer - _grabOffset, home.Size), HeldLift(now));
-
+            {
+                var bottom = _pointer - _grabOffset;
+                return (_offsets.Select(o => new Rect(bottom + o, _cardSize)).ToArray(), HeldLift(now));
+            }
             case Phase.Settling:
+            {
                 double e = Easing.OutCubic((now - _releasedAt) / SettleSeconds);
-                var from = _releaseTopLeft;
-                var at = new Point(from.X + (home.X - from.X) * e, from.Y + (home.Y - from.Y) * e);
-                return (new Rect(at, home.Size), _liftAtRelease * (1 - e));
-
+                var rects = new Rect[Cards.Count];
+                for (int i = 0; i < rects.Length; i++)
+                {
+                    var from = _releaseTopLeft + _offsets[i];
+                    var home = homes[i];
+                    rects[i] = new Rect(from.X + (home.X - from.X) * e, from.Y + (home.Y - from.Y) * e, home.Width, home.Height);
+                }
+                return (rects, _liftAtRelease * (1 - e));
+            }
             default:
                 return null;
         }
@@ -123,7 +139,8 @@ public sealed class DragController
         if (_phase == Phase.Settling && now - _releasedAt >= SettleSeconds)
         {
             _phase = Phase.Idle;
-            Card = null;
+            Cards = [];
+            _offsets = [];
             Column = -1;
         }
     }
