@@ -33,6 +33,7 @@ public static class FrameScripts
         ["rules"] = new(RulesDemo, Suits: state => UncoveringMove(state) is not null),
         ["run"] = new(RunDemo, Suits: state => RunSetup(state) is not null),
         ["stock"] = new(StockDemo, Suits: state => StockSetup(state) is not null),
+        ["foundations"] = new(FoundationsDemo, Suits: state => FoundationPlan(state) is not null),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -148,6 +149,82 @@ public static class FrameScripts
     }
 
     /// <summary>
+    /// Play aces and twos up to the foundations, drawing from the stock when nothing else
+    /// will go. Every play is dragged by hand except one, which is double-clicked.
+    /// </summary>
+    private static FrameScript FoundationsDemo(GameState state, TableLayout layout)
+    {
+        var plan = FoundationPlan(state)
+            ?? throw new InvalidOperationException("This deal doesn't bring up two aces and two twos quickly; try another --seed, or leave --seed out.");
+        int doubleClicked = DoubleClickedPlay(plan);
+        var events = new List<PointerEvent>();
+        var stock = layout.StockRect;
+        var stockClick = new Point(stock.X + stock.Width * 0.5, stock.Y + stock.Height * 0.55);
+
+        var current = state;
+        double t = 0.6;
+        for (int i = 0; i < plan.Count; i++)
+        {
+            var move = plan[i];
+            double flip = Rules.Uncovers(current, move) ? TableView.FlipDelay + TableView.FlipSeconds : 0;
+            if (move == Move.Draw)
+            {
+                AddClick(events, t, stockClick);
+                t += 0.75;
+            }
+            else if (i == doubleClicked)
+            {
+                var card = layout.TopCardRect(current, move.From);
+                double second = AddDoubleClick(events, t, new Point(card.X + card.Width * 0.5, card.Y + card.Height * 0.55));
+                t = second + Math.Max(DragController.SendSeconds, flip) + 0.6;
+            }
+            else
+            {
+                double released = AddMove(events, t, current, move, layout, seconds: 1.1);
+                t = released + Math.Max(DragController.SettleSeconds, flip) + 0.5;
+            }
+            current = Rules.Apply(current, move);
+        }
+        return new FrameScript("foundations", t + 0.6, events, Expected: current);
+    }
+
+    /// <summary>
+    /// A short way to get at least two aces and two twos up: play anything that goes up,
+    /// otherwise draw from the stock. Null if it takes too many draws in this deal.
+    /// </summary>
+    private static List<Move>? FoundationPlan(GameState state)
+    {
+        const int MaxDraws = 8;
+        var plan = new List<Move>();
+        int draws = 0;
+        var current = state;
+        while (true)
+        {
+            var up = Rules.LegalMoves(current).Where(m => m.To.Kind == PileKind.Foundation).Cast<Move?>().FirstOrDefault();
+            if (up is { } play)
+            {
+                plan.Add(play);
+                current = Rules.Apply(current, play);
+                var upCards = current.Foundations.SelectMany(f => f).ToList();
+                if (upCards.Count(c => c.Rank == Rank.Ace) >= 2 && upCards.Count(c => c.Rank == Rank.Two) >= 2)
+                    return plan;
+                continue;
+            }
+            if (draws == MaxDraws || !Rules.IsLegal(current, Move.Draw)) return null;
+            plan.Add(Move.Draw);
+            current = Rules.Apply(current, Move.Draw);
+            draws++;
+        }
+    }
+
+    /// <summary>The play to double-click: the last one from a column if there is one, else the last play.</summary>
+    private static int DoubleClickedPlay(List<Move> plan)
+    {
+        int fromColumn = plan.FindLastIndex(m => m.To.Kind == PileKind.Foundation && m.From.Kind == PileKind.Tableau);
+        return fromColumn >= 0 ? fromColumn : plan.FindLastIndex(m => m.To.Kind == PileKind.Foundation);
+    }
+
+    /// <summary>
     /// How many cards to draw (at least three, so it reads as clicking through the stock)
     /// before the waste card can be played, and that play.
     /// </summary>
@@ -185,7 +262,7 @@ public static class FrameScripts
 
     /// <summary>A legal move that turns over a face-down card, if this position has one.</summary>
     private static Move? UncoveringMove(GameState state) =>
-        Rules.LegalMoves(state).Where(m => Rules.Uncovers(state, m)).Cast<Move?>().FirstOrDefault();
+        Rules.LegalMoves(state).Where(m => m.To.Kind == PileKind.Tableau && Rules.Uncovers(state, m)).Cast<Move?>().FirstOrDefault();
 
     /// <summary>A face-up top card and a non-empty column it may not be dropped on, as far apart as possible.</summary>
     private static (int From, int Onto) IllegalDrop(GameState state)
@@ -212,6 +289,17 @@ public static class FrameScripts
         events.Add(new(at + 0.1, PointerAction.Up, p));
     }
 
+    /// <summary>Two quick clicks on the same spot. Returns the time of the second press.</summary>
+    private static double AddDoubleClick(List<PointerEvent> events, double at, Point p)
+    {
+        const double Gap = 0.2;
+        events.Add(new(at, PointerAction.Down, p));
+        events.Add(new(at + 0.07, PointerAction.Up, p));
+        events.Add(new(at + Gap, PointerAction.Down, p));
+        events.Add(new(at + Gap + 0.07, PointerAction.Up, p));
+        return at + Gap;
+    }
+
     /// <summary>
     /// Perform a legal move by hand: press on the bottom card of what moves (near its top
     /// edge, which shows even when cards lie over it), carry it along an arc and let go a
@@ -219,15 +307,16 @@ public static class FrameScripts
     /// </summary>
     private static double AddMove(List<PointerEvent> events, double start, GameState state, Move move, TableLayout layout, double seconds = 1.3)
     {
-        int to = move.To.Index;
-        bool fromWaste = move.From.Kind == PileKind.Waste;
-        var source = fromWaste
-            ? layout.WasteRect
-            : layout.TableauCardRects(move.From.Index, state.Tableau[move.From.Index])[^move.Count];
+        bool fromColumn = move.From.Kind == PileKind.Tableau;
+        var source = fromColumn
+            ? layout.TableauCardRects(move.From.Index, state.Tableau[move.From.Index])[^move.Count]
+            : layout.TopCardRect(state, move.From);
         var after = Rules.Apply(state, move);
-        var landing = layout.TableauCardRects(to, after.Tableau[to])[^move.Count];
+        var landing = move.To.Kind == PileKind.Tableau
+            ? layout.TableauCardRects(move.To.Index, after.Tableau[move.To.Index])[^move.Count]
+            : layout.TopCardRect(after, move.To);
 
-        var grab = new Point(source.X + source.Width * 0.5, source.Y + layout.CardHeight * (fromWaste ? 0.4 : 0.12));
+        var grab = new Point(source.X + source.Width * 0.5, source.Y + layout.CardHeight * (fromColumn ? 0.12 : 0.4));
         var drop = grab + (landing.TopLeft - source.TopLeft) + new Vector(layout.CardWidth * 0.12, layout.CardHeight * 0.08);
         return AddDrag(events, start, Arc(grab, drop, layout), seconds);
     }

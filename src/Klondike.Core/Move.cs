@@ -8,6 +8,7 @@ public readonly record struct Pile(PileKind Kind, int Index = 0)
     public static Pile Stock => new(PileKind.Stock);
     public static Pile Waste => new(PileKind.Waste);
     public static Pile Tableau(int column) => new(PileKind.Tableau, column);
+    public static Pile Foundation(int index) => new(PileKind.Foundation, index);
 
     public override string ToString() => Kind is PileKind.Tableau or PileKind.Foundation ? $"{Kind} {Index + 1}" : Kind.ToString();
 }

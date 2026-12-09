@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
@@ -60,6 +61,9 @@ public static class HeadlessModes
             if (CheckStock(game) is { } stockProblem)
                 return Fail(stockProblem);
 
+            if (CheckWin() is { } winProblem)
+                return Fail(winProblem);
+
             var scripts = new List<string>();
             foreach (var name in FrameScripts.Names)
             {
@@ -74,6 +78,7 @@ public static class HeadlessModes
             ConsoleOutput.Line($"check ok: dealt game #{seed} and rendered {frame.PixelWidth}x{frame.PixelHeight} offscreen; " +
                 $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home; " +
                 $"stock clicks through all {game.Stock.Count} cards and turns the waste back over; " +
+                $"double-clicking the last king up shows the win; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
             return 0;
         }
@@ -159,6 +164,53 @@ public static class HeadlessModes
         if (!IsNavy(ReadPixel(restored, stockSample))) return "the turned-over stock does not show a card back";
         if (!IsFelt(ReadPixel(restored, CardPainter.DesignToTarget(layout.WasteRect, new Point(40, 175)))))
             return "the waste still shows a card after turning it over";
+        return null;
+    }
+
+    /// <summary>
+    /// Sets up a game one card from won (the king of clubs alone in column 1), double-clicks
+    /// the king, and checks it flies up, the game is won and the win banner shows only once
+    /// it has landed. Returns a problem description, or null if all is well.
+    /// </summary>
+    private static string? CheckWin()
+    {
+        static ImmutableList<Card> UpTo(Suit suit, Rank top) =>
+            Enumerable.Range(1, (int)top).Select(r => new Card((Rank)r, suit)).ToImmutableList();
+
+        var king = new Card(Rank.King, Suit.Clubs);
+        var almost = new GameState(0, [], [],
+            [UpTo(Suit.Spades, Rank.King), UpTo(Suit.Hearts, Rank.King), UpTo(Suit.Clubs, Rank.Queen), UpTo(Suit.Diamonds, Rank.King)],
+            Enumerable.Range(0, GameState.TableauColumns)
+                .Select(c => c == 0 ? ImmutableList.Create(new TableauCard(king, FaceUp: true)) : ImmutableList<TableauCard>.Empty)
+                .ToImmutableArray());
+
+        var clock = new ManualClock();
+        var view = new TableView { State = almost, Clock = clock };
+        var size = new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight);
+        var layout = new TableLayout(size);
+        OffscreenRenderer.Render(view);
+        var bannerSample = new Point(size.Width * 0.315, size.Height * 0.5);   // inside the banner's left end, clear of its text
+        if (IsNavy(ReadPixel(Snapshot(view), bannerSample))) return "the win banner shows before the game is won";
+
+        var rect = layout.TableauCardRects(0, almost.Tableau[0])[^1];
+        var at = new Point(rect.X + rect.Width / 2, rect.Y + rect.Height / 2);
+        view.PointerDown(at);
+        clock.Now = 0.07;
+        view.PointerUp(at);
+        clock.Now = 0.2;
+        view.PointerDown(at);
+        view.PointerUp(at);
+        if (!Rules.IsWon(view.State!)) return "double-clicking the last king did not send it up";
+
+        clock.Now = 0.2 + DragController.SendSeconds / 2;
+        if (IsNavy(ReadPixel(Snapshot(view), bannerSample))) return "the win banner shows while the last card is still flying";
+
+        clock.Now = 0.2 + DragController.SendSeconds + 0.05;
+        var won = Snapshot(view);
+        if (view.IsAnimating) return "the last king never landed";
+        if (!IsNavy(ReadPixel(won, bannerSample))) return $"no win banner once the game is won (got {ReadPixel(won, bannerSample)})";
+        if (!IsIvory(ReadPixel(won, CardPainter.DesignToTarget(layout.FoundationRect(2), new Point(5, 175)))))
+            return "the king did not land on the clubs foundation";
         return null;
     }
 

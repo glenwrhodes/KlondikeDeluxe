@@ -22,6 +22,15 @@ internal static class Board
     public static GameState With(this GameState state, string stock = "", string waste = "") =>
         state with { Stock = Cards(stock), Waste = Cards(waste) };
 
+    /// <summary>The same position with these foundations, bottom card first: "A♠ 2♠". Missing ones are empty.</summary>
+    public static GameState WithFoundations(this GameState state, params string[] foundations) =>
+        state with
+        {
+            Foundations = Enumerable.Range(0, GameState.FoundationCount)
+                .Select(i => i < foundations.Length ? Cards(foundations[i]) : ImmutableList<Card>.Empty)
+                .ToImmutableArray(),
+        };
+
     private static ImmutableList<Card> Cards(string text) =>
         text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Card.Parse).ToImmutableList();
 

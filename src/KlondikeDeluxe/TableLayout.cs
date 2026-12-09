@@ -69,30 +69,49 @@ public sealed class TableLayout
     }
 
     /// <summary>
-    /// The column a dropped card is aimed at: the one whose cards it overlaps most (counting
-    /// its own column, so letting go near home means "no move"). Null if it overlaps none.
+    /// The pile a dropped card is aimed at: the column or foundation it overlaps most
+    /// (counting the pile it came from, so letting go near home means "no move"). Runs of
+    /// more than one card only aim at columns. Null if it overlaps nothing.
     /// </summary>
-    public int? DropColumn(Rect dropped, GameState state)
+    public Pile? DropTarget(Rect dropped, GameState state, int cardCount)
     {
-        int? best = null;
+        Pile? best = null;
         double bestArea = 0;
+        void Consider(Pile pile, Rect area)
+        {
+            area.Intersect(dropped);
+            double overlap = area.IsEmpty ? 0 : area.Width * area.Height;
+            if (overlap > bestArea)
+            {
+                bestArea = overlap;
+                best = pile;
+            }
+        }
+
         for (int col = 0; col < GameState.TableauColumns; col++)
         {
             var cards = state.Tableau[col];
             var area = TableauSlotRect(col);
             if (cards.Count > 0)
                 area.Union(TableauCardRects(col, cards)[^1]);
-
-            area.Intersect(dropped);
-            double overlap = area.IsEmpty ? 0 : area.Width * area.Height;
-            if (overlap > bestArea)
-            {
-                bestArea = overlap;
-                best = col;
-            }
+            Consider(Pile.Tableau(col), area);
         }
+
+        if (cardCount == 1)
+            for (int f = 0; f < GameState.FoundationCount; f++)
+                Consider(Pile.Foundation(f), FoundationRect(f));
+
         return best;
     }
+
+    /// <summary>Where the top card of a pile lies (for a column, its top card; for an empty one, its slot).</summary>
+    public Rect TopCardRect(GameState state, Pile pile) => pile.Kind switch
+    {
+        PileKind.Stock => StockRect,
+        PileKind.Waste => WasteRect,
+        PileKind.Foundation => FoundationRect(pile.Index),
+        _ => state.Tableau[pile.Index].IsEmpty ? TableauSlotRect(pile.Index) : TableauCardRects(pile.Index, state.Tableau[pile.Index])[^1],
+    };
 
     private Rect SlotAt(int column, double y) => new(_left + column * _pitch, y, CardWidth, CardHeight);
 }

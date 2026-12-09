@@ -16,9 +16,14 @@ public sealed class DragController
     public const double LiftSeconds = 0.12;
     public const double SettleSeconds = 0.28;
 
+    /// <summary>How long a card sent off by a double-click takes to fly to its foundation.</summary>
+    public const double SendSeconds = 0.4;
+
     private enum Phase { Idle, Held, Settling }
 
     private Phase _phase = Phase.Idle;
+    private double _settleSeconds = SettleSeconds;
+    private bool _sent;                       // settling after a double-click: rises and lands, rather than dropping from the hand
     private Vector _grabOffset;               // pointer position minus the bottom card's top-left corner
     private Vector[] _offsets = [];           // each card's top-left relative to the bottom card's, as fanned in the column
     private Size _cardSize;
@@ -46,9 +51,9 @@ public sealed class DragController
     }
 
     /// <summary>
-    /// Pick up the top waste card, or the face-up tableau card under <paramref name="p"/> and
-    /// every card on top of it if they form a run that may move together. Returns true if
-    /// anything was picked up.
+    /// Pick up the top waste or foundation card, or the face-up tableau card under
+    /// <paramref name="p"/> and every card on top of it if they form a run that may move
+    /// together. Returns true if anything was picked up.
     /// </summary>
     public bool Press(Point p, double now, GameState state, TableLayout layout)
     {
@@ -60,6 +65,15 @@ public sealed class DragController
         {
             if (state.Waste.IsEmpty) return false;
             PickUp([state.Waste[^1]], [waste], Pile.Waste, p, now);
+            return true;
+        }
+
+        for (int f = 0; f < GameState.FoundationCount; f++)
+        {
+            var slot = layout.FoundationRect(f);
+            if (!slot.Contains(p)) continue;
+            if (state.Foundations[f].IsEmpty) return false;
+            PickUp([state.Foundations[f][^1]], [slot], Pile.Foundation(f), p, now);
             return true;
         }
 
@@ -112,7 +126,29 @@ public sealed class DragController
         _releaseTopLeft = p - _grabOffset;
         _liftAtRelease = HeldLift(now);
         _releasedAt = now;
+        _settleSeconds = SettleSeconds;
+        _sent = false;
         Home = settleOn;
+        _phase = Phase.Settling;
+    }
+
+    /// <summary>
+    /// Send one card flying from <paramref name="from"/> (where it is drawn now, at height
+    /// <paramref name="lift"/>) to the top of <paramref name="to"/>, rising and landing on the
+    /// way. Takes over from anything already moving: a double-click's first click may have
+    /// just picked the card up and let it go.
+    /// </summary>
+    public void Send(Card card, Rect from, double lift, Pile to, double now)
+    {
+        Cards = [card];
+        _offsets = [new Vector()];
+        _cardSize = from.Size;
+        _releaseTopLeft = from.TopLeft;
+        _liftAtRelease = lift;
+        _releasedAt = now;
+        _settleSeconds = SendSeconds;
+        _sent = true;
+        Home = to;
         _phase = Phase.Settling;
     }
 
@@ -133,7 +169,8 @@ public sealed class DragController
             }
             case Phase.Settling:
             {
-                double e = Easing.OutCubic((now - _releasedAt) / SettleSeconds);
+                double t = (now - _releasedAt) / _settleSeconds;
+                double e = _sent ? Easing.InOutSine(t) : Easing.OutCubic(t);
                 var rects = new Rect[Cards.Count];
                 for (int i = 0; i < rects.Length; i++)
                 {
@@ -141,7 +178,9 @@ public sealed class DragController
                     var home = homes[i];
                     rects[i] = new Rect(from.X + (home.X - from.X) * e, from.Y + (home.Y - from.Y) * e, home.Width, home.Height);
                 }
-                return (rects, _liftAtRelease * (1 - e));
+                double lift = _liftAtRelease * (1 - e);
+                if (_sent) lift = Math.Max(lift, 0.8 * Math.Sin(Math.PI * e));
+                return (rects, lift);
             }
             default:
                 return null;
@@ -151,7 +190,7 @@ public sealed class DragController
     /// <summary>Ends the settle slide once its time is up, whether or not a frame was drawn in between.</summary>
     private void FinishIfDue(double now)
     {
-        if (_phase == Phase.Settling && now - _releasedAt >= SettleSeconds)
+        if (_phase == Phase.Settling && now - _releasedAt >= _settleSeconds)
         {
             _phase = Phase.Idle;
             Cards = [];
