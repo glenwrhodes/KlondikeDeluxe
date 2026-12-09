@@ -133,17 +133,18 @@ public sealed class DragController
     }
 
     /// <summary>
-    /// Send one card flying from <paramref name="from"/> (where it is drawn now, at height
-    /// <paramref name="lift"/>) to the top of <paramref name="to"/>, rising and landing on the
-    /// way. Takes over from anything already moving: a double-click's first click may have
-    /// just picked the card up and let it go.
+    /// Send cards flying from <paramref name="from"/> (where each is drawn now, bottom of the
+    /// run first, at height <paramref name="lift"/>) to the top of <paramref name="to"/>, rising
+    /// and landing on the way. Takes over from anything already moving: a double-click's first
+    /// click may have just picked the card up and let it go, and an undo may catch cards
+    /// still on their way.
     /// </summary>
-    public void Send(Card card, Rect from, double lift, Pile to, double now)
+    public void Send(IReadOnlyList<Card> cards, IReadOnlyList<Rect> from, double lift, Pile to, double now)
     {
-        Cards = [card];
-        _offsets = [new Vector()];
-        _cardSize = from.Size;
-        _releaseTopLeft = from.TopLeft;
+        Cards = cards;
+        _offsets = from.Select(r => r.TopLeft - from[0].TopLeft).ToArray();
+        _cardSize = from[0].Size;
+        _releaseTopLeft = from[0].TopLeft;
         _liftAtRelease = lift;
         _releasedAt = now;
         _settleSeconds = SendSeconds;
@@ -191,12 +192,16 @@ public sealed class DragController
     private void FinishIfDue(double now)
     {
         if (_phase == Phase.Settling && now - _releasedAt >= _settleSeconds)
-        {
-            _phase = Phase.Idle;
-            Cards = [];
-            _offsets = [];
-            Home = default;
-        }
+            Stop();
+    }
+
+    /// <summary>Drop whatever is settling: the cards are drawn resting in their pile straight away.</summary>
+    public void Stop()
+    {
+        _phase = Phase.Idle;
+        Cards = [];
+        _offsets = [];
+        Home = default;
     }
 
     private double HeldLift(double now) => Easing.OutCubic((now - _pressedAt) / LiftSeconds);

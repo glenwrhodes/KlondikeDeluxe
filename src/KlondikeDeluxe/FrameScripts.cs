@@ -39,6 +39,7 @@ public static class FrameScripts
         // Any deal it can win will do; without --seed, it picks one with a short game.
         ["game"] = new(GameDemo, Suits: state => WinningLine.Find(state) is not null,
                        Prefers: state => WinningLine.Find(state) is { Count: <= MaxGameMoves }),
+        ["undo"] = new(UndoDemo, Suits: state => UndoSetup(state) is not null),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -243,6 +244,62 @@ public static class FrameScripts
             current = Rules.Apply(current, move);
         }
         return new FrameScript("foundations", t + 0.6, events, Expected: current);
+    }
+
+    /// <summary>
+    /// Three moves: a draw from the stock, a drag that turns a card over, and a double-click
+    /// that sends a card up to a foundation. Then UNDO is pressed three times, and each move
+    /// plays backwards until the table is back at the deal.
+    /// </summary>
+    private static FrameScript UndoDemo(GameState state, TableLayout layout)
+    {
+        var (drag, up) = UndoSetup(state)
+            ?? throw new InvalidOperationException("In this deal no drag turns a card over after a draw, with a card to send up next; try another --seed, or leave --seed out.");
+        var events = new List<PointerEvent>();
+        var stock = layout.StockRect;
+
+        // 1. Draw.
+        AddClick(events, 0.6, new Point(stock.X + stock.Width * 0.5, stock.Y + stock.Height * 0.55));
+        var drawn = Rules.Apply(state, Move.Draw);
+
+        // 2. A drag that turns a card over.
+        double released = AddMove(events, 0.6 + TableView.DealSeconds + 0.7, drawn, drag, layout);
+        var dragged = Rules.Apply(drawn, drag);
+
+        // 3. A double-click that sends a card up.
+        double t = released + TableView.FlipDelay + TableView.FlipSeconds + 0.7;
+        var card = layout.TopCardRect(dragged, up.From);
+        double second = AddDoubleClick(events, t, new Point(card.X + card.Width * 0.5, card.Y + card.Height * 0.55));
+        double flip = Rules.Uncovers(dragged, up) ? DragController.SendSeconds * 0.5 + TableView.FlipSeconds : 0;
+        t = second + Math.Max(DragController.SendSeconds, flip) + 1.2;
+
+        // 4. UNDO, three times: each move plays backwards.
+        var undo = layout.UndoButtonRect;
+        var press = new Point(undo.X + undo.Width * 0.5, undo.Y + undo.Height * 0.5);
+        for (int i = 0; i < 3; i++)
+        {
+            AddClick(events, t, press);
+            t += 1.1;
+        }
+        return new FrameScript("undo", t + 0.6, events, Expected: state);
+    }
+
+    /// <summary>
+    /// After drawing one card: a drag between columns that turns a card over, then a card
+    /// (from a column or the waste) that can go up to a foundation.
+    /// </summary>
+    private static (Move Drag, Move Up)? UndoSetup(GameState state)
+    {
+        if (!Rules.IsLegal(state, Move.Draw)) return null;
+        var drawn = Rules.Apply(state, Move.Draw);
+        var options =
+            from drag in Rules.LegalMoves(drawn)
+            where drag.From.Kind == PileKind.Tableau && drag.To.Kind == PileKind.Tableau && Rules.Uncovers(drawn, drag)
+            let dragged = Rules.Apply(drawn, drag)
+            from up in Rules.LegalMoves(dragged)
+            where up.To.Kind == PileKind.Foundation && up.From.Kind != PileKind.Foundation
+            select (drag, up);
+        return options.Cast<(Move, Move)?>().FirstOrDefault();
     }
 
     /// <summary>

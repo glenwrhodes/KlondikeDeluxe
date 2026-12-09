@@ -38,6 +38,20 @@ public sealed class TableLayout
         _tableauY = _topY + CardHeight + tableSize.Height * RowGap;
     }
 
+    /// <summary>
+    /// A button in the right-hand margin, level with the top row of cards. Slot 0 is the
+    /// top one; later buttons stack below it.
+    /// </summary>
+    public Rect ButtonRect(int slot)
+    {
+        double boardRight = TableSize.Width - _left;
+        double width = Math.Min(CardWidth * 0.9, _left * 0.78);
+        double height = CardWidth * 0.34;
+        return new Rect(boardRight + (_left - width) / 2, _topY + slot * height * 1.35, width, height);
+    }
+
+    public Rect UndoButtonRect => ButtonRect(0);
+
     public Rect StockRect => SlotAt(0, _topY);
     public Rect WasteRect => SlotAt(1, _topY);
     public Rect FoundationRect(int index) => SlotAt(3 + index, _topY);

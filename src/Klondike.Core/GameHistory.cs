@@ -1,0 +1,42 @@
+namespace Klondike.Core;
+
+/// <summary>One move that was played, and the position it was played from.</summary>
+public readonly record struct PlayedMove(GameState Before, Move Move);
+
+/// <summary>
+/// The game so far: the current position and every move that led to it, so any number of
+/// moves can be taken back. Positions are immutable, so undoing a move just returns to the
+/// position it was played from (a card it turned over is face down again there).
+/// </summary>
+public sealed class GameHistory
+{
+    private readonly List<PlayedMove> _played = [];
+
+    public GameHistory(GameState start) => Current = start;
+
+    public GameState Current { get; private set; }
+
+    /// <summary>How many moves can be undone.</summary>
+    public int Count => _played.Count;
+
+    public bool CanUndo => _played.Count > 0;
+
+    /// <summary>Play a legal move and remember it. Throws if the move is not legal.</summary>
+    public GameState Play(Move move)
+    {
+        var next = Rules.Apply(Current, move);
+        _played.Add(new PlayedMove(Current, move));
+        Current = next;
+        return next;
+    }
+
+    /// <summary>Take back the last move: returns it, with the position it goes back to. Null if there is nothing to undo.</summary>
+    public PlayedMove? Undo()
+    {
+        if (_played.Count == 0) return null;
+        var last = _played[^1];
+        _played.RemoveAt(_played.Count - 1);
+        Current = last.Before;
+        return last;
+    }
+}

@@ -64,6 +64,9 @@ public static class HeadlessModes
             if (CheckWin() is { } winProblem)
                 return Fail(winProblem);
 
+            if (CheckUndo(game) is { } undoProblem)
+                return Fail(undoProblem);
+
             var scripts = new List<string>();
             foreach (var name in FrameScripts.Names)
             {
@@ -78,7 +81,7 @@ public static class HeadlessModes
             ConsoleOutput.Line($"check ok: dealt game #{seed} and rendered {frame.PixelWidth}x{frame.PixelHeight} offscreen; " +
                 $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home; " +
                 $"stock clicks through all {game.Stock.Count} cards and turns the waste back over; " +
-                $"double-clicking the last king up shows the win; " +
+                $"double-clicking the last king up shows the win; UNDO takes a draw back; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
             return 0;
         }
@@ -211,6 +214,52 @@ public static class HeadlessModes
         if (!IsNavy(ReadPixel(won, bannerSample))) return $"no win banner once the game is won (got {ReadPixel(won, bannerSample)})";
         if (!IsIvory(ReadPixel(won, CardPainter.DesignToTarget(layout.FoundationRect(2), new Point(5, 175)))))
             return "the king did not land on the clubs foundation";
+        return null;
+    }
+
+    /// <summary>
+    /// Clicks UNDO on a fresh deal (nothing happens), draws a card, then clicks UNDO again and
+    /// checks the card goes back onto the stock and the waste is empty once it has landed.
+    /// Returns a problem description, or null if all is well.
+    /// </summary>
+    private static string? CheckUndo(GameState game)
+    {
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock };
+        var layout = new TableLayout(new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight));
+        OffscreenRenderer.Render(view);
+        var undo = layout.UndoButtonRect;
+        var undoAt = new Point(undo.X + undo.Width / 2, undo.Y + undo.Height / 2);
+        var stockAt = new Point(layout.StockRect.X + layout.CardWidth / 2, layout.StockRect.Y + layout.CardHeight / 2);
+
+        void Click(Point p, double wait)
+        {
+            view.PointerDown(p);
+            view.PointerUp(p);
+            clock.Now += wait;
+        }
+
+        // Faded (felt shows through) until there is a move to undo, solid navy after.
+        var buttonSample = new Point(undo.X + undo.Width * 0.1, undo.Y + undo.Height / 2);
+        if (IsNavy(ReadPixel(Snapshot(view), buttonSample))) return "the UNDO button is lit before any move was made";
+        Click(undoAt, 0.5);
+        if (view.State != game || view.IsAnimating) return "UNDO did something before any move was made";
+
+        Click(stockAt, TableView.DealSeconds + 0.05);
+        if (!view.CanUndo) return "a draw from the stock can't be undone";
+        if (!IsNavy(ReadPixel(Snapshot(view), buttonSample))) return "no lit UNDO button in the right margin after a move";
+        Click(undoAt, 0.1);
+        if (!view.State!.Stock.SequenceEqual(game.Stock) || !view.State.Waste.IsEmpty)
+            return "UNDO did not put the drawn card back on the stock";
+        if (!view.IsAnimating) return "the undone card did not fly back to the stock";
+        clock.Now += TableView.DealSeconds;
+        var done = Snapshot(view);
+        if (view.IsAnimating) return "the undone card never landed on the stock";
+        if (!IsFelt(ReadPixel(done, CardPainter.DesignToTarget(layout.WasteRect, new Point(40, 175)))))
+            return "the waste still shows a card after undoing the draw";
+        if (!IsNavy(ReadPixel(done, CardPainter.DesignToTarget(layout.StockRect, new Point(40, 175)))))
+            return "the stock does not show a card back after undoing the draw";
+        if (view.CanUndo) return "UNDO is still offered with every move taken back";
         return null;
     }
 
