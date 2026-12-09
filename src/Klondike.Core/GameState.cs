@@ -52,9 +52,9 @@ public sealed record GameState(
             .Concat(Foundations.SelectMany(f => f))
             .Concat(Tableau.SelectMany(col => col.Select(t => t.Card)));
 
-    /// <summary>One line per pile, for logs and test failure messages.</summary>
+    /// <summary>One line per pile, bottom card first, for logs and test failure messages.</summary>
     public string Describe() => string.Join(Environment.NewLine,
-        new[] { $"stock: {Stock.Count} cards", $"waste: {string.Join(" ", Waste)}" }
+        new[] { $"stock: {string.Join(" ", Stock)}", $"waste: {string.Join(" ", Waste)}" }
             .Concat(Foundations.Select((f, i) => $"foundation {i + 1}: {string.Join(" ", f)}"))
             .Concat(Tableau.Select((c, i) => $"column {i + 1}: {string.Join(" ", c)}")));
 }

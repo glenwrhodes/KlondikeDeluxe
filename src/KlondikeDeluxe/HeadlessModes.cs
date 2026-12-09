@@ -57,6 +57,9 @@ public static class HeadlessModes
                 if (CheckDrag(game, cached) is { } dragProblem)
                     return Fail(dragProblem + (cached ? " (recording path, cached table layer)" : " (window path)"));
 
+            if (CheckStock(game) is { } stockProblem)
+                return Fail(stockProblem);
+
             var scripts = new List<string>();
             foreach (var name in FrameScripts.Names)
             {
@@ -70,6 +73,7 @@ public static class HeadlessModes
 
             ConsoleOutput.Line($"check ok: dealt game #{seed} and rendered {frame.PixelWidth}x{frame.PixelHeight} offscreen; " +
                 $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home; " +
+                $"stock clicks through all {game.Stock.Count} cards and turns the waste back over; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
             return 0;
         }
@@ -111,6 +115,50 @@ public static class HeadlessModes
         var settled = Snapshot(view);
         if (view.IsAnimating) return "the released card never finished sliding home";
         if (!IsIvory(ReadPixel(settled, homeSample))) return "the released card did not come back to its column";
+        return null;
+    }
+
+    /// <summary>
+    /// Clicks the stock until it is empty, checking each drawn card lands face up on the
+    /// waste, then clicks the empty spot and checks the waste turns back over into the stock
+    /// in its original order. Returns a problem description, or null if all is well.
+    /// </summary>
+    private static string? CheckStock(GameState game)
+    {
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock };
+        var layout = new TableLayout(new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight));
+        OffscreenRenderer.Render(view);
+        var click = new Point(layout.StockRect.X + layout.CardWidth / 2, layout.StockRect.Y + layout.CardHeight / 2);
+        var stockSample = CardPainter.DesignToTarget(layout.StockRect, new Point(40, 175));
+        var wasteSample = CardPainter.DesignToTarget(layout.WasteRect, new Point(5, 175));
+
+        void Click()
+        {
+            view.PointerDown(click);
+            view.PointerUp(click);
+            clock.Now += TableView.DealSeconds + 0.05;
+        }
+
+        for (int drawn = 1; drawn <= game.Stock.Count; drawn++)
+        {
+            Click();
+            if (view.State!.Waste.Count != drawn || view.State.Waste[^1] != game.Stock[^drawn])
+                return $"click {drawn} on the stock did not turn {game.Stock[^drawn]} onto the waste";
+        }
+        if (view.IsAnimating) return "a drawn card never finished landing on the waste";
+        var emptied = Snapshot(view);
+        if (!IsIvory(ReadPixel(emptied, wasteSample))) return "the waste does not show a face-up card";
+        if (!IsFelt(ReadPixel(emptied, stockSample))) return $"the empty stock still shows a card (got {ReadPixel(emptied, stockSample)})";
+
+        Click();
+        if (view.State!.Waste.Count != 0 || !view.State.Stock.SequenceEqual(game.Stock))
+            return "clicking the empty stock did not turn the waste back over in its original order";
+        if (view.IsAnimating) return "the waste never finished turning back over";
+        var restored = Snapshot(view);
+        if (!IsNavy(ReadPixel(restored, stockSample))) return "the turned-over stock does not show a card back";
+        if (!IsFelt(ReadPixel(restored, CardPainter.DesignToTarget(layout.WasteRect, new Point(40, 175)))))
+            return "the waste still shows a card after turning it over";
         return null;
     }
 

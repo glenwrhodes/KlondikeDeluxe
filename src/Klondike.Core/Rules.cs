@@ -2,7 +2,8 @@ namespace Klondike.Core;
 
 /// <summary>
 /// What may be moved where, and what a move does. So far: a card, or a run of
-/// face-up cards, from one tableau column onto another.
+/// face-up cards, from one tableau column onto another; drawing from the stock and
+/// turning the waste back over; and playing the waste card onto the tableau.
 /// </summary>
 public static class Rules
 {
@@ -31,15 +32,27 @@ public static class Rules
         return true;
     }
 
-    public static bool IsLegal(GameState state, Move move)
+    public static bool IsLegal(GameState state, Move move) => (move.From.Kind, move.To.Kind) switch
     {
-        if (move.From.Kind != PileKind.Tableau || move.To.Kind != PileKind.Tableau) return false;
-        if (!IsColumn(move.From.Index) || !IsColumn(move.To.Index) || move.From == move.To) return false;
+        // Draw one: the stock's top card turns face up onto the waste.
+        (PileKind.Stock, PileKind.Waste) => move.Count == 1 && !state.Stock.IsEmpty,
 
-        var from = state.Tableau[move.From.Index];
+        // Only once the stock is empty, the whole waste turns back over into it.
+        (PileKind.Waste, PileKind.Stock) => state.Stock.IsEmpty && !state.Waste.IsEmpty && move.Count == state.Waste.Count,
+
+        // The top waste card plays onto the tableau under the usual rules.
+        (PileKind.Waste, PileKind.Tableau) =>
+            move.Count == 1 && IsColumn(move.To.Index) && !state.Waste.IsEmpty
+            && CanPlaceOnTableau(state.Waste[^1], state.Tableau[move.To.Index]),
+
         // The bottom card of the run is the one that has to fit.
-        return IsMovableRun(from, move.Count) && CanPlaceOnTableau(from[^move.Count].Card, state.Tableau[move.To.Index]);
-    }
+        (PileKind.Tableau, PileKind.Tableau) =>
+            IsColumn(move.From.Index) && IsColumn(move.To.Index) && move.From != move.To
+            && IsMovableRun(state.Tableau[move.From.Index], move.Count)
+            && CanPlaceOnTableau(state.Tableau[move.From.Index][^move.Count].Card, state.Tableau[move.To.Index]),
+
+        _ => false,
+    };
 
     /// <summary>
     /// The position after <paramref name="move"/>. A face-down card left on top of the
@@ -49,6 +62,23 @@ public static class Rules
     {
         if (!IsLegal(state, move))
             throw new InvalidOperationException($"Illegal move {move}");
+
+        switch (move.From.Kind, move.To.Kind)
+        {
+            case (PileKind.Stock, PileKind.Waste):
+                return state with { Stock = state.Stock.RemoveAt(state.Stock.Count - 1), Waste = state.Waste.Add(state.Stock[^1]) };
+
+            case (PileKind.Waste, PileKind.Stock):
+                // Turning the pile over puts the first card drawn back on top, so the stock deals in the same order again.
+                return state with { Stock = state.Waste.Reverse(), Waste = [] };
+
+            case (PileKind.Waste, PileKind.Tableau):
+                return state with
+                {
+                    Waste = state.Waste.RemoveAt(state.Waste.Count - 1),
+                    Tableau = state.Tableau.SetItem(move.To.Index, state.Tableau[move.To.Index].Add(new TableauCard(state.Waste[^1], FaceUp: true))),
+                };
+        }
 
         var from = state.Tableau[move.From.Index];
         int keep = from.Count - move.Count;
@@ -71,7 +101,10 @@ public static class Rules
         return from.Count > move.Count && !from[^(move.Count + 1)].FaceUp;
     }
 
-    /// <summary>Every legal move in this position, single cards and runs.</summary>
+    /// <summary>
+    /// Every legal move in this position: tableau cards and runs, then the waste card onto
+    /// the tableau, then drawing from the stock (or turning the waste back over).
+    /// </summary>
     public static IEnumerable<Move> LegalMoves(GameState state)
     {
         for (int from = 0; from < GameState.TableauColumns; from++)
@@ -79,6 +112,15 @@ public static class Rules
                 for (int to = 0; to < GameState.TableauColumns; to++)
                     if (IsLegal(state, Move.Tableau(from, to, count)))
                         yield return Move.Tableau(from, to, count);
+
+        for (int to = 0; to < GameState.TableauColumns; to++)
+            if (IsLegal(state, Move.WasteToTableau(to)))
+                yield return Move.WasteToTableau(to);
+
+        if (IsLegal(state, Move.Draw))
+            yield return Move.Draw;
+        else if (IsLegal(state, Move.Recycle(state.Waste.Count)))
+            yield return Move.Recycle(state.Waste.Count);
     }
 
     private static bool IsColumn(int i) => i is >= 0 and < GameState.TableauColumns;

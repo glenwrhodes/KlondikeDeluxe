@@ -18,6 +18,13 @@ internal static class Board
             Enumerable.Repeat(ImmutableList<Card>.Empty, GameState.FoundationCount).ToImmutableArray(), tableau);
     }
 
+    /// <summary>The same position with this stock and waste, bottom card first: "4♣ 9♥ J♠".</summary>
+    public static GameState With(this GameState state, string stock = "", string waste = "") =>
+        state with { Stock = Cards(stock), Waste = Cards(waste) };
+
+    private static ImmutableList<Card> Cards(string text) =>
+        text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(Card.Parse).ToImmutableList();
+
     private static ImmutableList<TableauCard> Column(string text) =>
         text.Split(' ', StringSplitOptions.RemoveEmptyEntries)
             .Select(t => t.StartsWith('[')

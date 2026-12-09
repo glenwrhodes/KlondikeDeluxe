@@ -4,12 +4,12 @@ using Klondike.Core;
 namespace KlondikeDeluxe;
 
 /// <summary>
-/// Picking up and carrying a card, or a run of cards. Fed only by <see cref="Press"/>,
+/// Picking up and carrying a card (from the waste or the tableau), or a run of cards. Fed only by <see cref="Press"/>,
 /// <see cref="Move"/> and <see cref="Release"/> with a timestamp, so the mouse and a
 /// recorded script drive it through exactly the same code.
 ///
-/// On release the caller decides which column the cards now belong to (their new column
-/// after a legal drop, their old one otherwise) and they slide there.
+/// On release the caller decides which pile the cards now belong to (their new column
+/// after a legal drop, where they came from otherwise) and they slide there.
 /// </summary>
 public sealed class DragController
 {
@@ -30,8 +30,8 @@ public sealed class DragController
     /// <summary>The cards being carried or settling, bottom of the run first.</summary>
     public IReadOnlyList<Card> Cards { get; private set; } = [];
 
-    /// <summary>The column the cards belong to: where they came from while held, where they are going while settling.</summary>
-    public int Column { get; private set; } = -1;
+    /// <summary>The pile the cards belong to: where they came from while held, where they are going while settling.</summary>
+    public Pile Home { get; private set; }
 
     /// <summary>True while cards are held or settling, so the view knows to keep drawing frames.</summary>
     public bool IsActive => _phase != Phase.Idle;
@@ -46,13 +46,22 @@ public sealed class DragController
     }
 
     /// <summary>
-    /// Pick up the face-up card under <paramref name="p"/> and every card on top of it,
-    /// if they form a run that may move together. Returns true if anything was picked up.
+    /// Pick up the top waste card, or the face-up tableau card under <paramref name="p"/> and
+    /// every card on top of it if they form a run that may move together. Returns true if
+    /// anything was picked up.
     /// </summary>
     public bool Press(Point p, double now, GameState state, TableLayout layout)
     {
         FinishIfDue(now);
         if (_phase != Phase.Idle) return false;
+
+        var waste = layout.WasteRect;
+        if (waste.Contains(p))
+        {
+            if (state.Waste.IsEmpty) return false;
+            PickUp([state.Waste[^1]], [waste], Pile.Waste, p, now);
+            return true;
+        }
 
         for (int col = 0; col < GameState.TableauColumns; col++)
         {
@@ -67,18 +76,24 @@ public sealed class DragController
                 int count = cards.Count - i;
                 if (!Rules.IsMovableRun(cards, count)) return false;
 
-                Cards = cards.Skip(i).Select(c => c.Card).ToArray();
-                _offsets = rects.Skip(i).Select(r => r.TopLeft - rects[i].TopLeft).ToArray();
-                Column = col;
-                _grabOffset = p - rects[i].TopLeft;
-                _cardSize = rects[i].Size;
-                _pointer = p;
-                _pressedAt = now;
-                _phase = Phase.Held;
+                PickUp(cards.Skip(i).Select(c => c.Card).ToArray(), rects.Skip(i).ToArray(), Pile.Tableau(col), p, now);
                 return true;
             }
         }
         return false;
+    }
+
+    /// <param name="rects">Where each card lies now, bottom of the run first.</param>
+    private void PickUp(Card[] cards, Rect[] rects, Pile home, Point p, double now)
+    {
+        Cards = cards;
+        _offsets = rects.Select(r => r.TopLeft - rects[0].TopLeft).ToArray();
+        Home = home;
+        _grabOffset = p - rects[0].TopLeft;
+        _cardSize = rects[0].Size;
+        _pointer = p;
+        _pressedAt = now;
+        _phase = Phase.Held;
     }
 
     public void Move(Point p, double now)
@@ -89,22 +104,22 @@ public sealed class DragController
     /// <summary>Where the bottom card of the run would lie (on the table, before lifting) if let go at <paramref name="p"/>.</summary>
     public Rect CardRectAt(Point p) => new(p - _grabOffset, _cardSize);
 
-    /// <summary>Let go: the cards slide from where they were dropped onto the top of <paramref name="settleColumn"/>.</summary>
-    public void Release(Point p, double now, int settleColumn)
+    /// <summary>Let go: the cards slide from where they were dropped onto the top of <paramref name="settleOn"/>.</summary>
+    public void Release(Point p, double now, Pile settleOn)
     {
         if (_phase != Phase.Held) return;
         _pointer = p;
         _releaseTopLeft = p - _grabOffset;
         _liftAtRelease = HeldLift(now);
         _releasedAt = now;
-        Column = settleColumn;
+        Home = settleOn;
         _phase = Phase.Settling;
     }
 
     /// <summary>
     /// Advances to <paramref name="now"/> and says where to draw each moving card and how
     /// high the run is lifted (0 on the table, 1 fully raised). <paramref name="homes"/> are
-    /// the cards' resting places at the top of <see cref="Column"/>. Null when nothing is moving.
+    /// the cards' resting places at the top of <see cref="Home"/>. Null when nothing is moving.
     /// </summary>
     public (Rect[] Rects, double Lift)? Animate(double now, IReadOnlyList<Rect> homes)
     {
@@ -141,7 +156,7 @@ public sealed class DragController
             _phase = Phase.Idle;
             Cards = [];
             _offsets = [];
-            Column = -1;
+            Home = default;
         }
     }
 

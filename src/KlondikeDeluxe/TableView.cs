@@ -20,12 +20,23 @@ public sealed class TableView : FrameworkElement
     /// <summary>An uncovered card waits a moment after the drop, then turns over in this long.</summary>
     public const double FlipDelay = 0.12, FlipSeconds = 0.34;
 
+    /// <summary>How long a card takes to turn over on its way from the stock to the waste (or the waste back to the stock).</summary>
+    public const double DealSeconds = 0.32;
+
     /// <summary>A card turning face up at the top of a column, starting at <see cref="StartsAt"/>.</summary>
     private sealed record CardFlip(int Column, Card Card, double StartsAt);
+
+    /// <summary>
+    /// A card travelling between stock and waste, turning over on the way: face up onto the
+    /// waste when drawn, or face down into the stock when the waste is turned back over
+    /// (that one card stands for the whole pile).
+    /// </summary>
+    private sealed record CardFlight(Card Card, PileKind To, double StartsAt);
 
     private GameState? _state;
     private readonly DragController _drag = new();
     private readonly List<CardFlip> _flips = new();
+    private readonly List<CardFlight> _flights = new();
     private bool _ticking;
 
     /// <summary>The position to show. Setting it redraws the table and drops any animation in progress.</summary>
@@ -36,6 +47,7 @@ public sealed class TableView : FrameworkElement
         {
             _state = value;
             _flips.Clear();
+            _flights.Clear();
             InvalidateVisual();
         }
     }
@@ -43,14 +55,15 @@ public sealed class TableView : FrameworkElement
     /// <summary>Animation time source. Real time by default; frame recording swaps in a manual clock.</summary>
     public IClock Clock { get; set; } = new SystemClock();
 
-    /// <summary>True while a card is held, settling, or turning over.</summary>
+    /// <summary>True while a card is held, settling, turning over, or travelling between stock and waste.</summary>
     public bool IsAnimating
     {
         get
         {
             double now = Clock.Now;
             _flips.RemoveAll(f => now >= f.StartsAt + FlipSeconds);
-            return _drag.IsBusy(now) || _flips.Count > 0;
+            _flights.RemoveAll(f => now >= f.StartsAt + DealSeconds);
+            return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0;
         }
     }
 
@@ -67,14 +80,50 @@ public sealed class TableView : FrameworkElement
 
     // ---- Input: the mouse handlers below and the frame scripts both call these. ----
 
+    /// <summary>
+    /// A press on the stock draws a card (or, once the stock is empty, turns the waste back
+    /// over). A press on the waste card or a face-up tableau card picks it up.
+    /// </summary>
     public void PointerDown(Point p)
     {
-        if (_state is null) return;
-        if (_drag.Press(p, Clock.Now, _state, new TableLayout(RenderSize)))
+        if (_state is null || _drag.IsHeld) return;
+        double now = Clock.Now;
+        var layout = new TableLayout(RenderSize);
+
+        if (layout.StockRect.Contains(p))
         {
-            _flips.RemoveAll(f => f.Column == _drag.Column); // grabbed mid-turn: it's in the hand now
+            ClickStock(now);
+            return;
+        }
+
+        if (_drag.Press(p, now, _state, layout))
+        {
+            // Grabbed mid-turn: it's in the hand now.
+            if (_drag.Home.Kind == PileKind.Waste)
+                _flights.RemoveAll(f => f.To == PileKind.Waste);
+            else
+                _flips.RemoveAll(f => f.Column == _drag.Home.Index);
             Redraw();
         }
+    }
+
+    private void ClickStock(double now)
+    {
+        if (Rules.IsLegal(_state!, Move.Draw))
+        {
+            var card = _state!.Stock[^1];
+            _state = Rules.Apply(_state, Move.Draw);
+            _flights.Add(new CardFlight(card, PileKind.Waste, now));
+        }
+        else if (Rules.IsLegal(_state!, Move.Recycle(_state!.Waste.Count)))
+        {
+            var top = _state.Waste[^1];
+            _state = Rules.Apply(_state, Move.Recycle(_state.Waste.Count));
+            _flights.RemoveAll(f => f.To == PileKind.Waste);
+            _flights.Add(new CardFlight(top, PileKind.Stock, now));
+        }
+        else return;
+        Redraw();
     }
 
     public void PointerMove(Point p)
@@ -93,19 +142,21 @@ public sealed class TableView : FrameworkElement
         if (_state is null || !_drag.IsHeld) return;
 
         double now = Clock.Now;
-        int from = _drag.Column, settle = from;
+        Pile source = _drag.Home, settle = source;
         var layout = new TableLayout(RenderSize);
 
-        if (layout.DropColumn(_drag.CardRectAt(p), _state) is int to && to != from)
+        if (layout.DropColumn(_drag.CardRectAt(p), _state) is int to && Pile.Tableau(to) != source)
         {
-            var move = Move.Tableau(from, to, _drag.Cards.Count);
+            var move = source.Kind == PileKind.Waste
+                ? Move.WasteToTableau(to)
+                : Move.Tableau(source.Index, to, _drag.Cards.Count);
             if (Rules.IsLegal(_state, move))
             {
                 bool uncovers = Rules.Uncovers(_state, move);
                 _state = Rules.Apply(_state, move);
-                settle = to;
+                settle = Pile.Tableau(to);
                 if (uncovers)
-                    _flips.Add(new CardFlip(from, _state.Tableau[from][^1].Card, now + FlipDelay));
+                    _flips.Add(new CardFlip(source.Index, _state.Tableau[source.Index][^1].Card, now + FlipDelay));
             }
         }
 
@@ -158,6 +209,29 @@ public sealed class TableView : FrameworkElement
 
     // ---- Drawing ----
 
+    /// <summary>
+    /// Cards left out of the resting table because they are drawn moving on top of it:
+    /// how many off the top of each column and of the waste, and whether the stock is hidden
+    /// (while the turned-over waste travels back into it).
+    /// </summary>
+    private sealed class Hidden
+    {
+        public readonly int[] Columns = new int[GameState.TableauColumns];
+        public int Waste;
+        public bool Stock;
+
+        /// <summary>All of it in one number, for the cached layer's key.</summary>
+        public long Packed()
+        {
+            long packed = 0;
+            for (int col = 0; col < Columns.Length; col++)
+                packed |= (long)Math.Min(Columns[col], 31) << (col * 5);
+            packed |= (long)Math.Min(Waste, 63) << 35;
+            if (Stock) packed |= 1L << 41;
+            return packed;
+        }
+    }
+
     /// <summary>How many face-down cards to draw stacked under the top of the stock, to show its depth.</summary>
     private static int StockDepthLayers(int count) => Math.Min(3, (count + 7) / 8);
 
@@ -173,22 +247,33 @@ public sealed class TableView : FrameworkElement
         var layout = new TableLayout(RenderSize);
         bool animating = IsAnimating; // also retires finished animations
 
-        // Cards in motion are left out of the resting table and drawn on top of it.
-        // hidden[c] = how many cards to leave off the top of column c.
-        var hidden = new int[GameState.TableauColumns];
+        var hidden = new Hidden();
         (Rect[] Rects, double Lift)? moving = null;
         if (animating && _drag.IsActive)
         {
-            int col = _drag.Column, count = _drag.Cards.Count;
-            var homes = layout.TableauCardRects(col, _state.Tableau[col]).TakeLast(count).ToArray();
+            var home = _drag.Home;
+            int count = _drag.Cards.Count;
+            Rect[] homes = home.Kind == PileKind.Waste
+                ? [layout.WasteRect]
+                : layout.TableauCardRects(home.Index, _state.Tableau[home.Index]).TakeLast(count).ToArray();
             moving = _drag.Animate(now, homes);
-            if (moving is not null) hidden[col] = count;
+            if (moving is not null)
+            {
+                if (home.Kind == PileKind.Waste) hidden.Waste += count;
+                else hidden.Columns[home.Index] = count;
+            }
         }
 
         // A flip only plays while its card is still the top of its column.
         _flips.RemoveAll(f => _state.Tableau[f.Column] is var c && (c.IsEmpty || c[^1].Card != f.Card));
         foreach (var flip in _flips)
-            hidden[flip.Column] = Math.Max(hidden[flip.Column], 1);
+            hidden.Columns[flip.Column] = Math.Max(hidden.Columns[flip.Column], 1);
+
+        foreach (var flight in _flights)
+        {
+            if (flight.To == PileKind.Waste) hidden.Waste++;
+            else hidden.Stock = true;
+        }
 
         if (StaticLayerScale is { } scale)
             dc.DrawImage(StaticLayer(layout, hidden, scale), new Rect(RenderSize));
@@ -198,7 +283,17 @@ public sealed class TableView : FrameworkElement
         foreach (var flip in _flips)
         {
             var rect = layout.TableauCardRects(flip.Column, _state.Tableau[flip.Column])[^1];
-            DrawFlipping(dc, flip.Card, rect, (now - flip.StartsAt) / FlipSeconds);
+            double t = (now - flip.StartsAt) / FlipSeconds;
+            if (t <= 0) CardPainter.DrawBack(dc, rect);
+            else DrawTurning(dc, flip.Card, rect, Easing.InOutSine(t), endsFaceUp: true);
+        }
+
+        foreach (var flight in _flights)
+        {
+            double e = Easing.InOutSine((now - flight.StartsAt) / DealSeconds);
+            var (from, to) = flight.To == PileKind.Waste ? (layout.StockRect, layout.WasteRect) : (layout.WasteRect, layout.StockRect);
+            var rect = new Rect(from.X + (to.X - from.X) * e, from.Y + (to.Y - from.Y) * e, from.Width, from.Height);
+            DrawTurning(dc, flight.Card, rect, e, endsFaceUp: flight.To == PileKind.Waste);
         }
 
         if (moving is { } m)
@@ -206,26 +301,21 @@ public sealed class TableView : FrameworkElement
                 DrawLifted(dc, _drag.Cards[i], m.Rects[i], m.Lift);
     }
 
-    /// <summary>Felt and every resting card, leaving <paramref name="hidden"/>[c] cards off the top of each column c.</summary>
-    private void DrawStatic(DrawingContext dc, TableLayout layout, int[] hidden)
+    /// <summary>Felt and every resting card, leaving out the ones in <paramref name="hidden"/>.</summary>
+    private void DrawStatic(DrawingContext dc, TableLayout layout, Hidden hidden)
     {
         Felt.Draw(dc, new Rect(RenderSize));
-        DrawStock(dc, layout);
-        DrawPileTop(dc, layout.WasteRect, _state!.Waste, SlotKind.Waste);
+        DrawStock(dc, layout, hidden.Stock);
+        DrawWaste(dc, layout, hidden.Waste);
         for (int i = 0; i < GameState.FoundationCount; i++)
-            DrawPileTop(dc, layout.FoundationRect(i), _state.Foundations[i], SlotKind.Foundation);
+            DrawPileTop(dc, layout.FoundationRect(i), _state!.Foundations[i], SlotKind.Foundation);
         for (int col = 0; col < GameState.TableauColumns; col++)
-            DrawColumn(dc, layout, col, leaveOff: hidden[col]);
+            DrawColumn(dc, layout, col, leaveOff: hidden.Columns[col]);
     }
 
-    private BitmapSource StaticLayer(TableLayout layout, int[] hidden, int scale)
+    private BitmapSource StaticLayer(TableLayout layout, Hidden hidden, int scale)
     {
-        // Pack the hidden counts (at most 19 per column) into one number for the cache key.
-        long packed = 0;
-        for (int col = 0; col < hidden.Length; col++)
-            packed |= (long)hidden[col] << (col * 5);
-
-        var key = (_state, packed, RenderSize, scale);
+        var key = (_state, hidden.Packed(), RenderSize, scale);
         if (_staticLayer is null || _staticLayerKey != key)
         {
             var visual = new DrawingVisual();
@@ -250,26 +340,20 @@ public sealed class TableView : FrameworkElement
     }
 
     /// <summary>
-    /// A card turning over in place: it lifts a little, narrows to an edge showing its back,
-    /// then widens again showing its face. <paramref name="t"/> runs 0..1; before 0 it rests face down.
+    /// A card turning over: it lifts a little, narrows to an edge, then widens again showing
+    /// its other side. <paramref name="e"/> runs 0..1 (already eased).
     /// </summary>
-    private static void DrawFlipping(DrawingContext dc, Card card, Rect rect, double t)
+    private static void DrawTurning(DrawingContext dc, Card card, Rect rect, double e, bool endsFaceUp)
     {
-        if (t <= 0)
-        {
-            CardPainter.DrawBack(dc, rect);
-            return;
-        }
-
-        double e = Easing.InOutSine(t);
+        e = Easing.Clamp01(e);
         double turn = Math.Abs(Math.Cos(Math.PI * e));   // 1 flat, 0 edge-on
         double lift = 0.6 * Math.Sin(Math.PI * e);
         var r = Raise(rect, lift, widthFactor: Math.Max(turn, 0.02));
         CardPainter.DrawLiftShadow(dc, r, lift);
-        if (e < 0.5)
-            CardPainter.DrawBack(dc, r);
-        else
+        if ((e >= 0.5) == endsFaceUp)
             CardPainter.DrawFace(dc, card, r);
+        else
+            CardPainter.DrawBack(dc, r);
     }
 
     private static Rect Raise(Rect rect, double lift, double widthFactor)
@@ -282,10 +366,10 @@ public sealed class TableView : FrameworkElement
             w, h);
     }
 
-    private void DrawStock(DrawingContext dc, TableLayout layout)
+    private void DrawStock(DrawingContext dc, TableLayout layout, bool hidden)
     {
         var slot = layout.StockRect;
-        if (_state!.Stock.IsEmpty)
+        if (_state!.Stock.IsEmpty || hidden)
         {
             CardPainter.DrawSlot(dc, slot, SlotKind.Stock);
             return;
@@ -300,6 +384,17 @@ public sealed class TableView : FrameworkElement
             CardPainter.DrawBack(dc, r);
         }
         CardPainter.DrawBack(dc, slot);
+    }
+
+    /// <summary>The waste's top card, or the one under it while the top few are on their way or in the hand.</summary>
+    private void DrawWaste(DrawingContext dc, TableLayout layout, int hidden)
+    {
+        var waste = _state!.Waste;
+        int showing = waste.Count - hidden;
+        if (showing <= 0)
+            CardPainter.DrawSlot(dc, layout.WasteRect, SlotKind.Waste);
+        else
+            CardPainter.DrawFace(dc, waste[showing - 1], layout.WasteRect);
     }
 
     private static void DrawPileTop(DrawingContext dc, Rect slot, IReadOnlyList<Card> pile, SlotKind kind)

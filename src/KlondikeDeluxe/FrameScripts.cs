@@ -32,6 +32,7 @@ public static class FrameScripts
         ["drag"] = new(Drag),
         ["rules"] = new(RulesDemo, Suits: state => UncoveringMove(state) is not null),
         ["run"] = new(RunDemo, Suits: state => RunSetup(state) is not null),
+        ["stock"] = new(StockDemo, Suits: state => StockSetup(state) is not null),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -121,6 +122,51 @@ public static class FrameScripts
     }
 
     /// <summary>
+    /// Click through a few cards from the stock, then drag the waste card onto a column it fits.
+    /// </summary>
+    private static FrameScript StockDemo(GameState state, TableLayout layout)
+    {
+        var (draws, play) = StockSetup(state)
+            ?? throw new InvalidOperationException("In this deal no card from the first few draws plays onto the tableau; try another --seed, or leave --seed out.");
+        var events = new List<PointerEvent>();
+        var stock = layout.StockRect;
+        var click = new Point(stock.X + stock.Width * 0.5, stock.Y + stock.Height * 0.55);
+
+        const double ClickEvery = 0.75;
+        var current = state;
+        double lastClick = 0;
+        for (int i = 0; i < draws; i++)
+        {
+            lastClick = 0.6 + i * ClickEvery;
+            AddClick(events, lastClick, click);
+            current = Rules.Apply(current, Move.Draw);
+        }
+
+        double released = AddMove(events, start: lastClick + TableView.DealSeconds + 0.8, current, play, layout);
+        var after = Rules.Apply(current, play);
+        return new FrameScript("stock", released + DragController.SettleSeconds + 1.0, events, Expected: after);
+    }
+
+    /// <summary>
+    /// How many cards to draw (at least three, so it reads as clicking through the stock)
+    /// before the waste card can be played, and that play.
+    /// </summary>
+    private static (int Draws, Move Play)? StockSetup(GameState state)
+    {
+        const int MinDraws = 3, MaxDraws = 8;
+        var current = state;
+        for (int draws = 1; draws <= MaxDraws && Rules.IsLegal(current, Move.Draw); draws++)
+        {
+            current = Rules.Apply(current, Move.Draw);
+            if (draws < MinDraws) continue;
+            var play = Rules.LegalMoves(current).Where(m => m.From.Kind == PileKind.Waste && m.To.Kind == PileKind.Tableau)
+                .Cast<Move?>().FirstOrDefault();
+            if (play is { } m) return (draws, m);
+        }
+        return null;
+    }
+
+    /// <summary>
     /// A single-card move that builds a run of two or more, followed by a legal move of
     /// that whole run to another column. Prefers a second move that turns a card over.
     /// </summary>
@@ -128,7 +174,7 @@ public static class FrameScripts
     {
         var options =
             from build in Rules.LegalMoves(state)
-            where build.Count == 1
+            where build.Count == 1 && build.From.Kind == PileKind.Tableau && build.To.Kind == PileKind.Tableau
             let middle = Rules.Apply(state, build)
             from runMove in Rules.LegalMoves(middle)
             where runMove.From == build.To && runMove.Count >= 2
@@ -159,6 +205,13 @@ public static class FrameScripts
     private static Rect TopRect(TableLayout layout, GameState state, int column) =>
         layout.TableauCardRects(column, state.Tableau[column])[^1];
 
+    /// <summary>A quick click: press and let go on the same spot a moment later.</summary>
+    private static void AddClick(List<PointerEvent> events, double at, Point p)
+    {
+        events.Add(new(at, PointerAction.Down, p));
+        events.Add(new(at + 0.1, PointerAction.Up, p));
+    }
+
     /// <summary>
     /// Perform a legal move by hand: press on the bottom card of what moves (near its top
     /// edge, which shows even when cards lie over it), carry it along an arc and let go a
@@ -166,20 +219,27 @@ public static class FrameScripts
     /// </summary>
     private static double AddMove(List<PointerEvent> events, double start, GameState state, Move move, TableLayout layout, double seconds = 1.3)
     {
-        int from = move.From.Index, to = move.To.Index;
-        var source = layout.TableauCardRects(from, state.Tableau[from])[^move.Count];
+        int to = move.To.Index;
+        bool fromWaste = move.From.Kind == PileKind.Waste;
+        var source = fromWaste
+            ? layout.WasteRect
+            : layout.TableauCardRects(move.From.Index, state.Tableau[move.From.Index])[^move.Count];
         var after = Rules.Apply(state, move);
         var landing = layout.TableauCardRects(to, after.Tableau[to])[^move.Count];
 
-        var grab = new Point(source.X + source.Width * 0.5, source.Y + layout.CardHeight * 0.12);
+        var grab = new Point(source.X + source.Width * 0.5, source.Y + layout.CardHeight * (fromWaste ? 0.4 : 0.12));
         var drop = grab + (landing.TopLeft - source.TopLeft) + new Vector(layout.CardWidth * 0.12, layout.CardHeight * 0.08);
         return AddDrag(events, start, Arc(grab, drop, layout), seconds);
     }
 
-    /// <summary>A path from <paramref name="a"/> to <paramref name="b"/> that bows upward, like a hand lifting a card across.</summary>
+    /// <summary>
+    /// A path from <paramref name="a"/> to <paramref name="b"/> that bows upward, like a hand
+    /// lifting a card across, but never so high that the card leaves the top of the table.
+    /// </summary>
     private static Point[] Arc(Point a, Point b, TableLayout layout)
     {
-        var mid = new Point((a.X + b.X) / 2, Math.Min(a.Y, b.Y) - layout.CardHeight * 0.45);
+        double top = Math.Min(a.Y, b.Y) - layout.CardHeight * 0.45;
+        var mid = new Point((a.X + b.X) / 2, Math.Max(top, layout.CardHeight * 0.55));
         return [a, mid, b];
     }
 
