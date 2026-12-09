@@ -57,11 +57,20 @@ public static class HeadlessModes
                 if (CheckDrag(game, cached) is { } dragProblem)
                     return Fail(dragProblem + (cached ? " (recording path, cached table layer)" : " (window path)"));
 
+            var scripts = new List<string>();
+            foreach (var name in FrameScripts.Names)
+            {
+                if (CheckScript(name) is { } scriptProblem)
+                    return Fail($"script '{name}': {scriptProblem}");
+                scripts.Add(name);
+            }
+
             if (Application.Current.Windows.Count != 0)
                 return Fail("a window was created in check mode");
 
             ConsoleOutput.Line($"check ok: dealt game #{seed} and rendered {frame.PixelWidth}x{frame.PixelHeight} offscreen; " +
-                $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home");
+                $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home; " +
+                $"scripts end where expected: {string.Join(", ", scripts)}");
             return 0;
         }
         catch (Exception ex)
@@ -98,10 +107,31 @@ public static class HeadlessModes
             return $"the held card is not under the pointer (felt showing: {ReadPixel(held, carried)})";
 
         view.PointerUp(grab + carry);
-        clock.Now = 0.2 + DragController.ReturnSeconds + 0.05;
+        clock.Now = 0.2 + DragController.SettleSeconds + 0.05;
         var settled = Snapshot(view);
         if (view.IsAnimating) return "the released card never finished sliding home";
         if (!IsIvory(ReadPixel(settled, homeSample))) return "the released card did not come back to its column";
+        return null;
+    }
+
+    /// <summary>
+    /// Replays a script on its own deal through the pointer methods, without saving frames,
+    /// and checks the game ends in the position the script promises, with nothing still moving.
+    /// </summary>
+    private static string? CheckScript(string name)
+    {
+        var game = GameState.Deal(FrameScripts.PreferredSeed(name) ?? DefaultSeed);
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock };
+        OffscreenRenderer.Render(view);
+        var script = FrameScripts.Build(name, game, new TableLayout(view.RenderSize));
+
+        Play(view, clock, script, onFrame: null);
+        clock.Now = script.Duration;
+        if (view.IsAnimating) return "still animating when the script ends";
+        if (view.State!.Describe() != script.Expected.Describe())
+            return $"ended in the wrong position.{Environment.NewLine}Expected:{Environment.NewLine}{script.Expected.Describe()}" +
+                $"{Environment.NewLine}Got:{Environment.NewLine}{view.State.Describe()}";
         return null;
     }
 
@@ -111,7 +141,7 @@ public static class HeadlessModes
         return OffscreenRenderer.Render(view);
     }
 
-    public static int RunFrames(string directory, int scale, int seed, string? scriptName)
+    public static int RunFrames(string directory, int scale, int? requestedSeed, string? scriptName)
     {
         try
         {
@@ -121,7 +151,15 @@ public static class HeadlessModes
                 return 2;
             }
 
+            // Without --seed, a script plays the first deal it can perform in.
+            int seed = requestedSeed ?? (scriptName is null ? null : FrameScripts.PreferredSeed(scriptName)) ?? DefaultSeed;
             var game = GameState.Deal(seed);
+            if (scriptName is not null && !FrameScripts.Suits(scriptName, game))
+            {
+                ConsoleOutput.Error($"Script '{scriptName}' can't be performed in game #{seed}. " +
+                    $"Leave --seed out to use game #{FrameScripts.PreferredSeed(scriptName)}.");
+                return 2;
+            }
             Directory.CreateDirectory(directory);
             var faceUp = string.Join(" ", game.Tableau.Select(c => c[^1].Card));
 
@@ -168,6 +206,26 @@ public static class HeadlessModes
         var saving = new Queue<Task>();
         int maxSaving = Math.Max(2, Environment.ProcessorCount / 2);
 
+        Play(view, clock, script, onFrame: frame =>
+        {
+            view.InvalidateVisual();
+            var bitmap = OffscreenRenderer.Render(view, scale: scale);   // frozen, so safe to hand to another thread
+            var path = FramePath(directory, frame + 1);
+            saving.Enqueue(Task.Run(() => OffscreenRenderer.SavePng(bitmap, path)));
+            if (saving.Count >= maxSaving)
+                saving.Dequeue().Wait();
+        });
+        Task.WaitAll(saving.ToArray());
+        return script.FrameCount;
+    }
+
+    /// <summary>
+    /// Steps the clock one frame (1/60 s) at a time through the script, feeding each pointer
+    /// event to the view through the same methods the mouse handlers call, then calls
+    /// <paramref name="onFrame"/> with the frame number.
+    /// </summary>
+    private static void Play(TableView view, ManualClock clock, FrameScript script, Action<int>? onFrame)
+    {
         int next = 0;
         for (int frame = 0; frame < script.FrameCount; frame++)
         {
@@ -182,16 +240,8 @@ public static class HeadlessModes
                     case PointerAction.Up: view.PointerUp(e.Position); break;
                 }
             }
-
-            view.InvalidateVisual();
-            var bitmap = OffscreenRenderer.Render(view, scale: scale);   // frozen, so safe to hand to another thread
-            var path = FramePath(directory, frame + 1);
-            saving.Enqueue(Task.Run(() => OffscreenRenderer.SavePng(bitmap, path)));
-            if (saving.Count >= maxSaving)
-                saving.Dequeue().Wait();
+            onFrame?.Invoke(frame);
         }
-        Task.WaitAll(saving.ToArray());
-        return script.FrameCount;
     }
 
     private static string FramePath(string directory, int number) =>

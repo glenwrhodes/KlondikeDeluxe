@@ -26,4 +26,28 @@ public readonly record struct Card(Rank Rank, Suit Suit)
         Suit.Hearts => "♥",
         _ => "♠",
     };
+
+    /// <summary>Reads the <see cref="ToString"/> form back, e.g. "7♦", "10♠", "K♥".</summary>
+    public static Card Parse(string text)
+    {
+        if (text.Length < 2) throw new FormatException($"Not a card: '{text}'");
+        var suit = text[^1] switch
+        {
+            '♣' => Suit.Clubs,
+            '♦' => Suit.Diamonds,
+            '♥' => Suit.Hearts,
+            '♠' => Suit.Spades,
+            _ => throw new FormatException($"Unknown suit in '{text}'"),
+        };
+        var rank = text[..^1] switch
+        {
+            "A" => Rank.Ace,
+            "J" => Rank.Jack,
+            "Q" => Rank.Queen,
+            "K" => Rank.King,
+            var n when int.TryParse(n, out int v) && v is >= 2 and <= 10 => (Rank)v,
+            _ => throw new FormatException($"Unknown rank in '{text}'"),
+        };
+        return new Card(rank, suit);
+    }
 }

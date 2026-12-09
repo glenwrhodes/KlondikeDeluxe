@@ -68,5 +68,31 @@ public sealed class TableLayout
         return rects;
     }
 
+    /// <summary>
+    /// The column a dropped card is aimed at: the one whose cards it overlaps most (counting
+    /// its own column, so letting go near home means "no move"). Null if it overlaps none.
+    /// </summary>
+    public int? DropColumn(Rect dropped, GameState state)
+    {
+        int? best = null;
+        double bestArea = 0;
+        for (int col = 0; col < GameState.TableauColumns; col++)
+        {
+            var cards = state.Tableau[col];
+            var area = TableauSlotRect(col);
+            if (cards.Count > 0)
+                area.Union(TableauCardRects(col, cards)[^1]);
+
+            area.Intersect(dropped);
+            double overlap = area.IsEmpty ? 0 : area.Width * area.Height;
+            if (overlap > bestArea)
+            {
+                bestArea = overlap;
+                best = col;
+            }
+        }
+        return best;
+    }
+
     private Rect SlotAt(int column, double y) => new(_left + column * _pitch, y, CardWidth, CardHeight);
 }

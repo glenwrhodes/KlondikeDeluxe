@@ -17,17 +17,25 @@ public sealed class TableView : FrameworkElement
     /// <summary>How much bigger a fully lifted card looks, and how far it rises (in card heights).</summary>
     private const double LiftScale = 0.05, LiftRise = 0.02;
 
+    /// <summary>An uncovered card waits a moment after the drop, then turns over in this long.</summary>
+    public const double FlipDelay = 0.12, FlipSeconds = 0.34;
+
+    /// <summary>A card turning face up at the top of a column, starting at <see cref="StartsAt"/>.</summary>
+    private sealed record CardFlip(int Column, Card Card, double StartsAt);
+
     private GameState? _state;
     private readonly DragController _drag = new();
+    private readonly List<CardFlip> _flips = new();
     private bool _ticking;
 
-    /// <summary>The position to show. Setting it redraws the table.</summary>
+    /// <summary>The position to show. Setting it redraws the table and drops any animation in progress.</summary>
     public GameState? State
     {
         get => _state;
         set
         {
             _state = value;
+            _flips.Clear();
             InvalidateVisual();
         }
     }
@@ -35,8 +43,16 @@ public sealed class TableView : FrameworkElement
     /// <summary>Animation time source. Real time by default; frame recording swaps in a manual clock.</summary>
     public IClock Clock { get; set; } = new SystemClock();
 
-    /// <summary>True while a card is held or sliding home.</summary>
-    public bool IsAnimating => _drag.IsActive;
+    /// <summary>True while a card is held, settling, or turning over.</summary>
+    public bool IsAnimating
+    {
+        get
+        {
+            double now = Clock.Now;
+            _flips.RemoveAll(f => now >= f.StartsAt + FlipSeconds);
+            return _drag.IsBusy(now) || _flips.Count > 0;
+        }
+    }
 
     /// <summary>
     /// For offscreen recording: when set, everything that is not moving is rendered once
@@ -47,7 +63,7 @@ public sealed class TableView : FrameworkElement
     public int? StaticLayerScale { get; set; }
 
     private BitmapSource? _staticLayer;
-    private (GameState? State, int HiddenColumn, Size Size, int Scale) _staticLayerKey;
+    private (GameState? State, int HiddenTops, Size Size, int Scale) _staticLayerKey;
 
     // ---- Input: the mouse handlers below and the frame scripts both call these. ----
 
@@ -55,25 +71,52 @@ public sealed class TableView : FrameworkElement
     {
         if (_state is null) return;
         if (_drag.Press(p, Clock.Now, _state, new TableLayout(RenderSize)))
+        {
+            _flips.RemoveAll(f => f.Column == _drag.Column); // grabbed mid-turn: it's in the hand now
             Redraw();
+        }
     }
 
     public void PointerMove(Point p)
     {
         _drag.Move(p, Clock.Now);
-        if (_drag.IsActive) Redraw();
+        if (_drag.IsHeld) Redraw();
     }
 
+    /// <summary>
+    /// Let go of the held card. If it was dropped on another column and the move is legal,
+    /// the move is made and the card settles there (turning over any card it uncovered);
+    /// otherwise it slides back where it came from.
+    /// </summary>
     public void PointerUp(Point p)
     {
-        _drag.Release(p, Clock.Now);
+        if (_state is null || !_drag.IsHeld) return;
+
+        double now = Clock.Now;
+        int from = _drag.Column, settle = from;
+        var layout = new TableLayout(RenderSize);
+
+        if (layout.DropColumn(_drag.CardRectAt(p), _state) is int to && to != from)
+        {
+            var move = Move.Tableau(from, to);
+            if (Rules.IsLegal(_state, move))
+            {
+                bool uncovers = Rules.Uncovers(_state, move);
+                _state = Rules.Apply(_state, move);
+                settle = to;
+                if (uncovers)
+                    _flips.Add(new CardFlip(from, _state.Tableau[from][^1].Card, now + FlipDelay));
+            }
+        }
+
+        _drag.Release(p, now, settle);
         Redraw();
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         PointerDown(e.GetPosition(this));
-        if (_drag.IsActive) CaptureMouse();
+        if (_drag.IsHeld) CaptureMouse();
         e.Handled = true;
     }
 
@@ -96,7 +139,7 @@ public sealed class TableView : FrameworkElement
     private void Redraw()
     {
         InvalidateVisual();
-        if (!_ticking && IsVisible && _drag.IsActive)
+        if (!_ticking && IsVisible && IsAnimating)
         {
             _ticking = true;
             CompositionTarget.Rendering += OnFrame;
@@ -106,7 +149,7 @@ public sealed class TableView : FrameworkElement
     private void OnFrame(object? sender, EventArgs e)
     {
         InvalidateVisual();
-        if (!_drag.IsActive)
+        if (!IsAnimating)
         {
             CompositionTarget.Rendering -= OnFrame;
             _ticking = false;
@@ -126,29 +169,42 @@ public sealed class TableView : FrameworkElement
             return;
         }
 
+        double now = Clock.Now;
         var layout = new TableLayout(RenderSize);
+        bool animating = IsAnimating; // also retires finished animations
 
-        // Work out the moving card first: if its slide home just ended it goes back in its column.
+        // Cards in motion are left out of the resting table and drawn on top of it.
         (Rect Rect, double Lift)? moving = null;
-        if (_drag.IsActive)
+        int hiddenTops = 0;
+        if (animating && _drag.IsActive)
         {
             int col = _drag.Column;
-            var home = layout.TableauCardRects(col, _state.Tableau[col])[^1];
-            moving = _drag.Animate(Clock.Now, home);
+            moving = _drag.Animate(now, layout.TableauCardRects(col, _state.Tableau[col])[^1]);
+            if (moving is not null) hiddenTops |= 1 << col;
         }
 
-        int hiddenColumn = moving is not null ? _drag.Column : -1;
+        // A flip only plays while its card is still the top of its column.
+        _flips.RemoveAll(f => _state.Tableau[f.Column] is var c && (c.IsEmpty || c[^1].Card != f.Card));
+        foreach (var flip in _flips)
+            hiddenTops |= 1 << flip.Column;
+
         if (StaticLayerScale is { } scale)
-            dc.DrawImage(StaticLayer(layout, hiddenColumn, scale), new Rect(RenderSize));
+            dc.DrawImage(StaticLayer(layout, hiddenTops, scale), new Rect(RenderSize));
         else
-            DrawStatic(dc, layout, hiddenColumn);
+            DrawStatic(dc, layout, hiddenTops);
+
+        foreach (var flip in _flips)
+        {
+            var rect = layout.TableauCardRects(flip.Column, _state.Tableau[flip.Column])[^1];
+            DrawFlipping(dc, flip.Card, rect, (now - flip.StartsAt) / FlipSeconds);
+        }
 
         if (moving is { } m && _drag.Card is { } card)
             DrawLifted(dc, card, m.Rect, m.Lift);
     }
 
-    /// <summary>Felt and every resting card; the top card of <paramref name="hiddenColumn"/> is left out (it's in the air).</summary>
-    private void DrawStatic(DrawingContext dc, TableLayout layout, int hiddenColumn)
+    /// <summary>Felt and every resting card. Columns flagged in <paramref name="hiddenTops"/> are drawn without their top card.</summary>
+    private void DrawStatic(DrawingContext dc, TableLayout layout, int hiddenTops)
     {
         Felt.Draw(dc, new Rect(RenderSize));
         DrawStock(dc, layout);
@@ -156,17 +212,17 @@ public sealed class TableView : FrameworkElement
         for (int i = 0; i < GameState.FoundationCount; i++)
             DrawPileTop(dc, layout.FoundationRect(i), _state.Foundations[i], SlotKind.Foundation);
         for (int col = 0; col < GameState.TableauColumns; col++)
-            DrawColumn(dc, layout, col, skipTop: col == hiddenColumn);
+            DrawColumn(dc, layout, col, skipTop: (hiddenTops & (1 << col)) != 0);
     }
 
-    private BitmapSource StaticLayer(TableLayout layout, int hiddenColumn, int scale)
+    private BitmapSource StaticLayer(TableLayout layout, int hiddenTops, int scale)
     {
-        var key = (_state, hiddenColumn, RenderSize, scale);
+        var key = (_state, hiddenTops, RenderSize, scale);
         if (_staticLayer is null || _staticLayerKey != key)
         {
             var visual = new DrawingVisual();
             using (var ldc = visual.RenderOpen())
-                DrawStatic(ldc, layout, hiddenColumn);
+                DrawStatic(ldc, layout, hiddenTops);
             var bmp = new RenderTargetBitmap((int)Math.Ceiling(RenderSize.Width * scale), (int)Math.Ceiling(RenderSize.Height * scale),
                 96.0 * scale, 96.0 * scale, PixelFormats.Pbgra32);
             bmp.Render(visual);
@@ -180,14 +236,42 @@ public sealed class TableView : FrameworkElement
     /// <summary>A card raised off the table: slightly larger, nudged up, casting a deeper shadow.</summary>
     private static void DrawLifted(DrawingContext dc, Card card, Rect rect, double lift)
     {
-        double grow = 1 + LiftScale * lift;
-        var raised = new Rect(
-            rect.X - rect.Width * (grow - 1) / 2,
-            rect.Y - rect.Height * (grow - 1) / 2 - rect.Height * LiftRise * lift,
-            rect.Width * grow,
-            rect.Height * grow);
+        var raised = Raise(rect, lift, widthFactor: 1);
         CardPainter.DrawLiftShadow(dc, raised, lift);
         CardPainter.DrawFace(dc, card, raised);
+    }
+
+    /// <summary>
+    /// A card turning over in place: it lifts a little, narrows to an edge showing its back,
+    /// then widens again showing its face. <paramref name="t"/> runs 0..1; before 0 it rests face down.
+    /// </summary>
+    private static void DrawFlipping(DrawingContext dc, Card card, Rect rect, double t)
+    {
+        if (t <= 0)
+        {
+            CardPainter.DrawBack(dc, rect);
+            return;
+        }
+
+        double e = Easing.InOutSine(t);
+        double turn = Math.Abs(Math.Cos(Math.PI * e));   // 1 flat, 0 edge-on
+        double lift = 0.6 * Math.Sin(Math.PI * e);
+        var r = Raise(rect, lift, widthFactor: Math.Max(turn, 0.02));
+        CardPainter.DrawLiftShadow(dc, r, lift);
+        if (e < 0.5)
+            CardPainter.DrawBack(dc, r);
+        else
+            CardPainter.DrawFace(dc, card, r);
+    }
+
+    private static Rect Raise(Rect rect, double lift, double widthFactor)
+    {
+        double grow = 1 + LiftScale * lift;
+        double w = rect.Width * grow * widthFactor, h = rect.Height * grow;
+        return new Rect(
+            rect.X + (rect.Width - w) / 2,
+            rect.Y + (rect.Height - h) / 2 - rect.Height * LiftRise * lift,
+            w, h);
     }
 
     private void DrawStock(DrawingContext dc, TableLayout layout)

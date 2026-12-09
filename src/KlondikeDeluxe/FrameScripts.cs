@@ -8,8 +8,11 @@ public enum PointerAction { Down, Move, Up }
 /// <summary>One scripted pointer event at a time in seconds from the start of the recording.</summary>
 public readonly record struct PointerEvent(double Time, PointerAction Action, Point Position);
 
-/// <summary>A scripted performance: pointer events, and how long to keep recording.</summary>
-public sealed record FrameScript(string Name, double Duration, IReadOnlyList<PointerEvent> Events)
+/// <summary>
+/// A scripted performance: pointer events, how long to keep recording, and the position
+/// the game should be in at the end (so --check can verify the script did what it says).
+/// </summary>
+public sealed record FrameScript(string Name, double Duration, IReadOnlyList<PointerEvent> Events, GameState Expected)
 {
     public int FrameCount => (int)Math.Ceiling(Duration * FrameScripts.FramesPerSecond) + 1;
 }
@@ -22,17 +25,33 @@ public static class FrameScripts
 {
     public const int FramesPerSecond = 60;
 
-    private static readonly Dictionary<string, Func<GameState, TableLayout, FrameScript>> Builders =
-        new(StringComparer.OrdinalIgnoreCase)
-        {
-            ["drag"] = Drag,
-        };
+    private sealed record Entry(Func<GameState, TableLayout, FrameScript> Build, Func<GameState, bool>? Suits = null);
 
-    public static IEnumerable<string> Names => Builders.Keys;
+    private static readonly Dictionary<string, Entry> Scripts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["drag"] = new(Drag),
+        ["rules"] = new(RulesDemo, Suits: state => UncoveringMove(state) is not null),
+    };
 
-    public static bool Exists(string name) => Builders.ContainsKey(name);
+    public static IEnumerable<string> Names => Scripts.Keys;
 
-    public static FrameScript Build(string name, GameState state, TableLayout layout) => Builders[name](state, layout);
+    public static bool Exists(string name) => Scripts.ContainsKey(name);
+
+    public static FrameScript Build(string name, GameState state, TableLayout layout) => Scripts[name].Build(state, layout);
+
+    /// <summary>
+    /// The deal a script plays when no --seed is given: the first game it can perform in,
+    /// or null if any deal will do.
+    /// </summary>
+    public static int? PreferredSeed(string name) =>
+        Scripts[name].Suits is { } suits
+            ? Enumerable.Range(1, 10_000).First(seed => suits(GameState.Deal(seed)))
+            : null;
+
+    /// <summary>Can this script be performed in this deal?</summary>
+    public static bool Suits(string name, GameState state) => Scripts[name].Suits?.Invoke(state) ?? true;
+
+    // ---- Scripts ----
 
     /// <summary>
     /// Pick up the top card of the middle column, carry it in a loop around the table,
@@ -41,9 +60,7 @@ public static class FrameScripts
     private static FrameScript Drag(GameState state, TableLayout layout)
     {
         const int column = 3;
-        const double pressAt = 0.5, carrySeconds = 3.2, settleSeconds = 0.8;
-
-        var top = layout.TableauCardRects(column, state.Tableau[column])[^1];
+        var top = TopRect(layout, state, column);
         var grab = new Point(top.X + top.Width * 0.5, top.Y + top.Height * 0.4);
         var size = layout.TableSize;
         Point At(double fx, double fy) => new(size.Width * fx, size.Height * fy);
@@ -52,17 +69,85 @@ public static class FrameScripts
         // down through the empty felt and out to the right.
         Point[] path = [grab, At(0.64, 0.38), At(0.66, 0.2), At(0.42, 0.16), At(0.2, 0.36), At(0.24, 0.76), At(0.52, 0.86), At(0.8, 0.7)];
 
-        var events = new List<PointerEvent> { new(pressAt, PointerAction.Down, grab) };
-        int steps = (int)Math.Round(carrySeconds * FramesPerSecond);
-        for (int i = 1; i <= steps; i++)
-        {
-            double u = SmoothStep((double)i / steps);
-            events.Add(new(pressAt + (double)i / FramesPerSecond, PointerAction.Move, AlongPath(path, u)));
-        }
-        double releaseAt = pressAt + (double)steps / FramesPerSecond;
-        events.Add(new(releaseAt, PointerAction.Up, path[^1]));
+        var events = new List<PointerEvent>();
+        double released = AddDrag(events, start: 0.5, path, seconds: 3.2);
+        return new FrameScript("drag", released + DragController.SettleSeconds + 0.8, events, Expected: state);
+    }
 
-        return new FrameScript("drag", releaseAt + DragController.ReturnSeconds + settleSeconds, events);
+    /// <summary>
+    /// A legal drop that uncovers a face-down card (which turns over), then an illegal
+    /// drop that slides back.
+    /// </summary>
+    private static FrameScript RulesDemo(GameState state, TableLayout layout)
+    {
+        var legal = UncoveringMove(state)
+            ?? throw new InvalidOperationException("This deal has no move that turns a card over; try another --seed, or leave --seed out.");
+        var after = Rules.Apply(state, legal);
+        var events = new List<PointerEvent>();
+
+        // 1. Legal: carry the card over to its new column, letting go a little off its
+        //    final spot so it visibly settles into place.
+        int from = legal.From.Index, to = legal.To.Index;
+        var source = TopRect(layout, state, from);
+        var landing = TopRect(layout, after, to);
+        var grab = new Point(source.X + source.Width * 0.5, source.Y + source.Height * 0.3);
+        var drop = grab + (landing.TopLeft - source.TopLeft) + new Vector(layout.CardWidth * 0.12, layout.CardHeight * 0.08);
+        double released = AddDrag(events, start: 0.6, Arc(grab, drop, layout), seconds: 1.3);
+        double afterFlip = released + TableView.FlipDelay + TableView.FlipSeconds;
+
+        // 2. Illegal: in the new position, carry a card onto a column where it may not go.
+        var (bad, onto) = IllegalDrop(after);
+        var badRect = TopRect(layout, after, bad);
+        var badGrab = new Point(badRect.X + badRect.Width * 0.5, badRect.Y + badRect.Height * 0.3);
+        var badDrop = badGrab + (TopRect(layout, after, onto).TopLeft - badRect.TopLeft) + new Vector(0, layout.CardHeight * 0.25);
+        double released2 = AddDrag(events, start: afterFlip + 0.9, Arc(badGrab, badDrop, layout), seconds: 1.3);
+
+        return new FrameScript("rules", released2 + DragController.SettleSeconds + 1.0, events, Expected: after);
+    }
+
+    /// <summary>A legal move that turns over a face-down card, if this position has one.</summary>
+    private static Move? UncoveringMove(GameState state) =>
+        Rules.LegalMoves(state).Where(m => Rules.Uncovers(state, m)).Cast<Move?>().FirstOrDefault();
+
+    /// <summary>A face-up top card and a non-empty column it may not be dropped on, as far apart as possible.</summary>
+    private static (int From, int Onto) IllegalDrop(GameState state)
+    {
+        var options =
+            from f in Enumerable.Range(0, GameState.TableauColumns)
+            where state.Tableau[f].Count > 0 && state.Tableau[f][^1].FaceUp
+            from o in Enumerable.Range(0, GameState.TableauColumns)
+            where o != f && state.Tableau[o].Count > 0 && !Rules.IsLegal(state, Move.Tableau(f, o))
+            orderby Math.Abs(f - o) descending, f
+            select (f, o);
+        return options.First();
+    }
+
+    // ---- Helpers ----
+
+    private static Rect TopRect(TableLayout layout, GameState state, int column) =>
+        layout.TableauCardRects(column, state.Tableau[column])[^1];
+
+    /// <summary>A path from <paramref name="a"/> to <paramref name="b"/> that bows upward, like a hand lifting a card across.</summary>
+    private static Point[] Arc(Point a, Point b, TableLayout layout)
+    {
+        var mid = new Point((a.X + b.X) / 2, Math.Min(a.Y, b.Y) - layout.CardHeight * 0.45);
+        return [a, mid, b];
+    }
+
+    /// <summary>
+    /// Press at the first point at <paramref name="start"/>, move along the path once per
+    /// frame for <paramref name="seconds"/> (easing in and out), release at the last point.
+    /// Returns the release time.
+    /// </summary>
+    private static double AddDrag(List<PointerEvent> events, double start, IReadOnlyList<Point> path, double seconds)
+    {
+        events.Add(new(start, PointerAction.Down, path[0]));
+        int steps = (int)Math.Round(seconds * FramesPerSecond);
+        for (int i = 1; i <= steps; i++)
+            events.Add(new(start + (double)i / FramesPerSecond, PointerAction.Move, AlongPath(path, SmoothStep((double)i / steps))));
+        double end = start + (double)steps / FramesPerSecond;
+        events.Add(new(end, PointerAction.Up, path[^1]));
+        return end;
     }
 
     private static double SmoothStep(double t) => t * t * (3 - 2 * t);

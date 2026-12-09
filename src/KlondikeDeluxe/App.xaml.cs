@@ -34,8 +34,7 @@ public partial class App : Application
                 ExitWith(HeadlessModes.RunCheck(options.Seed ?? HeadlessModes.DefaultSeed));
                 break;
             case LaunchMode.Frames:
-                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!, options.Scale,
-                    options.Seed ?? HeadlessModes.DefaultSeed, options.Script));
+                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!, options.Scale, options.Seed, options.Script));
                 break;
             default:
                 // Playing without --seed gets a fresh random deal each time.

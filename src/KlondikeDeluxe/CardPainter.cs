@@ -170,11 +170,12 @@ public static class CardPainter
         }
     }
 
-    private static void PushDesignSpace(DrawingContext dc, Rect target)
-    {
-        double scale = target.Height / DesignHeight;
-        dc.PushTransform(new MatrixTransform(scale, 0, 0, scale, target.X, target.Y));
-    }
+    /// <summary>
+    /// Maps the design space onto <paramref name="target"/>. Width and height scale separately,
+    /// so a narrowed rectangle draws a card seen edge-on while it turns over.
+    /// </summary>
+    private static void PushDesignSpace(DrawingContext dc, Rect target) =>
+        dc.PushTransform(new MatrixTransform(target.Width / DesignWidth, 0, 0, target.Height / DesignHeight, target.X, target.Y));
 
     /// <summary>Soft drop shadow: stacked translucent rounded rects, offset down and right.</summary>
     private static void DrawShadow(DrawingContext dc)

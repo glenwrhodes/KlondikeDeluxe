@@ -33,4 +33,7 @@ public static class Easing
         t = 1 - Clamp01(t);
         return 1 - t * t * t;
     }
+
+    /// <summary>Gentle start and finish.</summary>
+    public static double InOutSine(double t) => (1 - Math.Cos(Math.PI * Clamp01(t))) / 2;
 }
