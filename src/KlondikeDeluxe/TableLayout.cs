@@ -45,9 +45,9 @@ public sealed class TableLayout
     public Rect ButtonRect(int slot)
     {
         double boardRight = TableSize.Width - _left;
-        double width = Math.Min(CardWidth * 0.9, _left * 0.78);
-        double height = CardWidth * 0.34;
-        return new Rect(boardRight + (_left - width) / 2, _topY + slot * height * 1.35, width, height);
+        double width = Math.Min(CardWidth * 1.35, _left * 0.84);
+        double height = Math.Min(CardWidth * 0.5, width * 0.4);
+        return new Rect(boardRight + (_left - width) / 2, _topY + slot * height * 1.3, width, height);
     }
 
     public Rect UndoButtonRect => ButtonRect(0);
@@ -58,7 +58,7 @@ public sealed class TableLayout
     {
         get
         {
-            double width = CardWidth * 3.2, height = CardWidth * 0.42;
+            double width = CardWidth * 4.2, height = CardWidth * 0.55;
             return new Rect((TableSize.Width - width) / 2, TableSize.Height * 0.86 - height / 2, width, height);
         }
     }

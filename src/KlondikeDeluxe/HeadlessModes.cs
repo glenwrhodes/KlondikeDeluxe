@@ -286,7 +286,7 @@ public static class HeadlessModes
 
         view.PointerDown(press);
         view.PointerUp(press);
-        clock.Now = 0.8;   // a full pulse in: at its brightest
+        clock.Now = TableView.GlowPulseSeconds;   // a full pulse in: at its brightest
         if (view.CurrentHint is not { } hint) return "HINT showed nothing on a fresh deal";
         if (!Rules.IsLegal(game, hint)) return $"HINT suggested an illegal move, {hint}";
 
@@ -295,7 +295,7 @@ public static class HeadlessModes
             ? layout.TableauCardRects(hint.From.Index, game.Tableau[hint.From.Index])[^hint.Count]
             : layout.TopCardRect(game, hint.From);
         double u = layout.CardWidth / 160;
-        var onGlow = new Point(source.X + source.Width / 2, source.Y - 5 * u);
+        var onGlow = new Point(source.X + source.Width / 2, source.Y - TableView.GlowOffset * u);
         var glow = ReadPixel(Snapshot(view), onGlow);
         if (!(glow.R > 190 && glow.G > 160 && glow.B < 150)) return $"the hinted card does not glow gold (got {glow})";
 

@@ -16,6 +16,14 @@ public static class Deco
     public static readonly Typeface LegendFace =
         new(new FontFamily("Bahnschrift, Segoe UI"), FontStyles.Normal, FontWeights.Normal, FontStretches.Normal);
 
+    /// <summary>Button labels: heavier than the legend face, so they read at a glance and in a video.</summary>
+    public static readonly Typeface ButtonFace =
+        new(new FontFamily("Bahnschrift, Segoe UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+
+    /// <summary>A bright gold for lettering on navy: the metallic gold's dark bands make small text muddy.</summary>
+    public static readonly Brush LabelGold = Frozen(new LinearGradientBrush(
+        Color.FromRgb(0xFA, 0xE8, 0xAE), Color.FromRgb(0xE2, 0xC0, 0x6A), new Point(0, 0), new Point(0, 1)));
+
     public static readonly Color InkColor = Color.FromRgb(0x16, 0x16, 0x1C);
     public static readonly Color CrimsonColor = Color.FromRgb(0xA6, 0x17, 0x2B);
     public static readonly Color NavyColor = Color.FromRgb(0x17, 0x25, 0x44);
@@ -111,11 +119,12 @@ public static class Deco
     }
 
     /// <summary>Widely letter-spaced capitals, centred on <paramref name="centreX"/>.</summary>
-    public static void DrawTrackedText(DrawingContext dc, string text, Brush brush, double size, double tracking, double centreX, double top)
+    public static void DrawTrackedText(DrawingContext dc, string text, Brush brush, double size, double tracking, double centreX, double top,
+        Typeface? face = null)
     {
         var glyphs = new List<(Geometry Shape, double Advance)>();
         foreach (char ch in text)
-            glyphs.Add((Text(ch.ToString(), LegendFace, size, out double advance), advance));
+            glyphs.Add((Text(ch.ToString(), face ?? LegendFace, size, out double advance), advance));
 
         double total = glyphs.Sum(g => g.Advance) + tracking * (glyphs.Count - 1);
         double x = centreX - total / 2;

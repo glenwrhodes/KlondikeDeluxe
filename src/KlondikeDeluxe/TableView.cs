@@ -537,9 +537,9 @@ public sealed class TableView : FrameworkElement
             double fade = Math.Min(Easing.Clamp01(age / 0.15), Easing.Clamp01((HintSeconds - age) / 0.35));
             if (_hint is { } hint)
             {
-                double pulse = 0.7 + 0.3 * Math.Cos(2 * Math.PI * age / 0.8);
+                double phase = age / GlowPulseSeconds % 1;   // 0 at the start of each pulse
                 foreach (var rect in HintRects(layout, hint))
-                    DrawGlow(dc, rect, layout.CardWidth, fade * pulse);
+                    DrawGlow(dc, rect, layout.CardWidth, fade, phase);
             }
             else
             {
@@ -582,22 +582,38 @@ public sealed class TableView : FrameworkElement
         yield return layout.TopCardRect(_state!, hint.To);
     }
 
-    private static readonly Color GlowColor = Color.FromRgb(0xF6, 0xDC, 0x7E);
+    private static readonly Color GlowColor = Color.FromRgb(0xFF, 0xDF, 0x6E);
+
+    /// <summary>How often the hint glow pulses, and sends a ripple out.</summary>
+    public const double GlowPulseSeconds = 0.8;
+
+    /// <summary>How far outside a card the glow's solid line runs, in 1/160ths of a card width.</summary>
+    public const double GlowOffset = 7;
 
     /// <summary>
-    /// A gold glow around a card or run: a crisp line with two soft halos outside it.
-    /// <paramref name="strength"/> 0..1 fades the whole glow.
+    /// A gold glow around a card or run, made to be seen even in a small video: a light gold
+    /// wash over the cards, a thick solid line just outside them inside wide soft halos, and
+    /// a ripple that spreads out and fades once every pulse. <paramref name="fade"/> 0..1 fades
+    /// it all in and out; <paramref name="phase"/> 0..1 is how far through the current pulse it is.
     /// </summary>
-    private static void DrawGlow(DrawingContext dc, Rect rect, double cardWidth, double strength)
+    private static void DrawGlow(DrawingContext dc, Rect rect, double cardWidth, double fade, double phase)
     {
-        double u = cardWidth / 160;
-        rect.Inflate(5 * u, 5 * u);
-        double radius = 12 * u;
-        foreach (var (thickness, alpha) in new[] { (18 * u, 0.16), (9 * u, 0.32), (2.6 * u, 1.0) })
-        {
-            var pen = new Pen(Deco.Solid(Color.FromArgb((byte)(255 * alpha * Easing.Clamp01(strength)), GlowColor.R, GlowColor.G, GlowColor.B)), thickness);
-            dc.DrawRoundedRectangle(null, pen, rect, radius, radius);
-        }
+        double u = cardWidth / 160, radius = 12 * u;
+        fade = Easing.Clamp01(fade);
+        double beat = 0.85 + 0.15 * Math.Cos(2 * Math.PI * phase);   // never dips below 70%
+        Brush Gold(double alpha) => Deco.Solid(Color.FromArgb((byte)(255 * Easing.Clamp01(alpha * fade)), GlowColor.R, GlowColor.G, GlowColor.B));
+
+        dc.DrawRoundedRectangle(Gold(0.16 * beat), null, rect, radius * 0.6, radius * 0.6);
+
+        var line = rect;
+        line.Inflate(GlowOffset * u, GlowOffset * u);
+        foreach (var (thickness, alpha) in new[] { (30 * u, 0.16), (17 * u, 0.3), (9 * u, 0.55), (5 * u, 1.0) })
+            dc.DrawRoundedRectangle(null, new Pen(Gold(alpha * beat), thickness), line, radius, radius);
+
+        var ripple = line;
+        double spread = 26 * u * Easing.OutCubic(phase);
+        ripple.Inflate(spread, spread);
+        dc.DrawRoundedRectangle(null, new Pen(Gold(0.8 * (1 - phase)), 4 * u), ripple, radius + spread, radius + spread);
     }
 
     /// <summary>For now, a simple panel across the middle of the table: navy, gold-framed, "YOU WIN".</summary>
@@ -637,17 +653,17 @@ public sealed class TableView : FrameworkElement
                 null, r, radius, radius);
 
         var inner = r;
-        inner.Inflate(-edge * 2.6, -edge * 2.6);
-        dc.DrawRoundedRectangle(null, new Pen(Deco.Gold, edge * 0.45), inner, radius * 0.6, radius * 0.6);
+        inner.Inflate(-edge * 2.4, -edge * 2.4);
+        dc.DrawRoundedRectangle(null, new Pen(Deco.Gold, edge * 0.5), inner, radius * 0.6, radius * 0.6);
 
-        double size = r.Height * 0.4, cy = r.Y + r.Height / 2;
-        var bounds = Deco.Text(label, Deco.LegendFace, size, out _).Bounds;
-        Deco.DrawTrackedText(dc, label, Deco.Gold, size, tracking: size * 0.22, centreX: r.X + r.Width / 2,
-            top: cy - (bounds.Top + bounds.Height / 2));
+        double size = r.Height * 0.42, cy = r.Y + r.Height / 2;
+        var bounds = Deco.Text(label, Deco.ButtonFace, size, out _).Bounds;
+        Deco.DrawTrackedText(dc, label, Deco.LabelGold, size, tracking: size * 0.2, centreX: r.X + r.Width / 2,
+            top: cy - (bounds.Top + bounds.Height / 2), face: Deco.ButtonFace);
 
-        double d = r.Height * 0.09, inset = r.Height * 0.42;
+        double d = r.Height * 0.08, inset = r.Height * 0.4;
         foreach (double x in new[] { r.Left + inset, r.Right - inset })
-            dc.DrawGeometry(Deco.Gold, null, Deco.Polygon(x, cy - d, x + d, cy, x, cy + d, x - d, cy));
+            dc.DrawGeometry(Deco.LabelGold, null, Deco.Polygon(x, cy - d, x + d, cy, x, cy + d, x - d, cy));
         dc.Pop();
     }
 
