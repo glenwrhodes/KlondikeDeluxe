@@ -1,0 +1,105 @@
+name: Build and release
+
+# Every push to main: build on a clean Windows runner, run the tests and --check, pack a
+# self-contained win-x64 zip, prove it runs from an empty folder with .NET out of the way,
+# and publish it as a GitHub release (public, so anyone can download it without signing in).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to create the release and its tag
+
+concurrency:
+  group: build-and-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: true
+      VERSION: 0.1.${{ github.run_number }}
+      ZIP: dist/KlondikeDeluxe-win-x64.zip
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      # The .NET 9 SDK builds; the .NET 8 runtime runs the tests and the framework-dependent build.
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+
+      - name: Build
+        run: dotnet build KlondikeDeluxe.sln -c Release
+
+      - name: Test
+        run: dotnet test KlondikeDeluxe.sln -c Release --no-build --logger "console;verbosity=normal"
+
+      - name: Check (build output)
+        run: ./.github/scripts/run-check.ps1 -Exe src/KlondikeDeluxe/bin/Release/net8.0-windows/KlondikeDeluxe.exe
+
+      - name: Pack self-contained win-x64 zip
+        run: ./.github/scripts/pack.ps1 -Version $env:VERSION -OutDir dist
+
+      - name: Check the zip from an empty folder, with .NET hidden
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'klondike-from-zip'
+          if (Test-Path $dir) { throw "$dir already exists" }
+          New-Item -ItemType Directory $dir | Out-Null
+          Expand-Archive $env:ZIP -DestinationPath $dir
+          Get-ChildItem $dir | Format-Table Name, Length
+
+          # Take the installed .NET out of the picture: stop anything running from it,
+          # rename its folder and drop it from PATH, so only what is in the zip can run.
+          $dotnetDir = Split-Path (Get-Command dotnet).Source
+          dotnet build-server shutdown | Out-Null
+          Get-Process dotnet, VBCSCompiler, MSBuild -ErrorAction SilentlyContinue | Stop-Process -Force
+          $hidden = "$dotnetDir-hidden"
+          foreach ($try in 1..10) {
+            try { Rename-Item $dotnetDir $hidden; break }
+            catch { if ($try -eq 10) { throw }; Start-Sleep -Seconds 3 }
+          }
+          $env:PATH = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'dotnet' }) -join ';'
+          Remove-Item Env:DOTNET_ROOT -ErrorAction SilentlyContinue
+          if (Get-Command dotnet -ErrorAction SilentlyContinue) { throw 'dotnet can still be found' }
+          Write-Host "Hid $dotnetDir; dotnet is no longer on PATH"
+
+          try { ./.github/scripts/run-check.ps1 -Exe (Join-Path $dir 'KlondikeDeluxe.exe') }
+          finally { Rename-Item $hidden $dotnetDir }
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v$env:VERSION"
+          $sha = $env:GITHUB_SHA.Substring(0, 7)
+          $notes = @"
+          Klondike solitaire with art-deco cards on green felt. Built from $sha on a clean Windows runner; the tests and ``--check`` passed, and ``--check`` passed again from this zip in an empty folder with .NET hidden.
+
+          **To play:** download ``KlondikeDeluxe-win-x64.zip``, unzip it anywhere and run ``KlondikeDeluxe.exe``. 64-bit Windows 10 or 11; nothing else to install. The exe isn't code-signed yet, so Windows SmartScreen may say "Windows protected your PC": choose **More info**, then **Run anyway**.
+
+          © 2026 Tiny Moosh Games Inc.
+          "@
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            # A re-run of the same workflow run: replace the zip on the existing release.
+            gh release upload $tag $env:ZIP --clobber --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create $tag $env:ZIP --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA `
+              --title "Klondike Deluxe $env:VERSION" --notes $notes --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh exited with code $LASTEXITCODE" }
+          Write-Host "Released ${tag}: https://github.com/$env:GITHUB_REPOSITORY/releases/tag/$tag"
