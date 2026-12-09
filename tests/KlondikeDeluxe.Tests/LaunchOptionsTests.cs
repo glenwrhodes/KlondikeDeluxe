@@ -18,13 +18,22 @@ public class LaunchOptionsTests
         var o = LaunchOptions.Parse(["--frames", "out/frames"]);
         Assert.Equal(LaunchMode.Frames, o.Mode);
         Assert.Equal("out/frames", o.FramesDirectory);
+        Assert.Equal(1, o.Scale);
     }
+
+    [Fact]
+    public void Frames_TakesScale() =>
+        Assert.Equal(2, LaunchOptions.Parse(["--frames", "out", "--scale", "2"]).Scale);
 
     [Theory]
     [InlineData("--frames")]
     [InlineData("--frames", "--check")]
     [InlineData("--check", "--frames", "x")]
     [InlineData("--bogus")]
+    [InlineData("--frames", "x", "--scale", "0")]
+    [InlineData("--frames", "x", "--scale", "9")]
+    [InlineData("--frames", "x", "--scale")]
+    [InlineData("--check", "--scale", "2")]
     public void BadArguments_Throw(params string[] args) =>
         Assert.Throws<ArgumentException>(() => LaunchOptions.Parse(args));
 }

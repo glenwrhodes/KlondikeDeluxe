@@ -31,7 +31,7 @@ public partial class App : Application
                 ExitWith(HeadlessModes.RunCheck());
                 break;
             case LaunchMode.Frames:
-                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!));
+                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!, options.Scale));
                 break;
             default:
                 ShutdownMode = ShutdownMode.OnMainWindowClose;

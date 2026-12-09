@@ -11,13 +11,19 @@ public enum LaunchMode
     Frames,
 }
 
-/// <summary>Parsed command line. Kept free of WPF so it can be unit-tested.</summary>
-public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = null)
+/// <summary>
+/// Parsed command line. Kept free of WPF so it can be unit-tested.
+/// <see cref="Scale"/> multiplies the 1920x1080 frame resolution (2 = 3840x2160).
+/// </summary>
+public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = null, int Scale = 1)
 {
+    public const int MaxScale = 4;
+
     public static LaunchOptions Parse(IReadOnlyList<string> args)
     {
         var mode = LaunchMode.Play;
         string? framesDir = null;
+        int scale = 1;
 
         for (int i = 0; i < args.Count; i++)
         {
@@ -32,12 +38,20 @@ public sealed record LaunchOptions(LaunchMode Mode, string? FramesDirectory = nu
                         throw new ArgumentException("--frames needs a directory, e.g. --frames out/frames");
                     framesDir = args[++i];
                     break;
+                case "--scale":
+                    if (i + 1 >= args.Count || !int.TryParse(args[i + 1], out scale) || scale < 1 || scale > MaxScale)
+                        throw new ArgumentException($"--scale needs a whole number from 1 to {MaxScale}");
+                    i++;
+                    break;
                 default:
                     throw new ArgumentException($"Unknown argument: {args[i]}");
             }
         }
 
-        return new LaunchOptions(mode, framesDir);
+        if (scale != 1 && mode != LaunchMode.Frames)
+            throw new ArgumentException("--scale only applies to --frames");
+
+        return new LaunchOptions(mode, framesDir, scale);
     }
 
     private static LaunchMode SetMode(LaunchMode current, LaunchMode requested) =>
