@@ -13,16 +13,26 @@ public static class HeadlessModes
         try
         {
             var frame = OffscreenRenderer.Render(new TableView());
+            var size = new Size(frame.PixelWidth, frame.PixelHeight);
 
-            // The middle of the table must be felt green, which proves the view actually drew.
-            var centre = ReadPixel(frame, frame.PixelWidth / 2, frame.PixelHeight / 2);
-            if (!(centre.G > centre.R + 30 && centre.G > centre.B + 30))
-                return Fail($"table centre is not felt green (got {centre})");
+            // Felt at the left edge of the table must be green: proves the felt drew.
+            var felt = ReadPixel(frame, new Point(size.Width * 0.08, size.Height / 2));
+            if (!(felt.G > felt.R + 30 && felt.G > felt.B + 30))
+                return Fail($"table felt is not green (got {felt})");
+
+            // Just inside the card's left edge must be ivory, and the heart of the spade dark.
+            var card = TableView.ShowcaseCardRect(size);
+            var ivory = ReadPixel(frame, CardPainter.DesignToTarget(card, new Point(5, 175)));
+            if (!(ivory.R > 200 && ivory.G > 200 && ivory.B > 180))
+                return Fail($"card face is not ivory (got {ivory})");
+            var spade = ReadPixel(frame, CardPainter.DesignToTarget(card, new Point(125, 182)));
+            if (!(spade.R < 60 && spade.G < 60 && spade.B < 60))
+                return Fail($"ace of spades pip is not dark (got {spade})");
 
             if (Application.Current.Windows.Count != 0)
                 return Fail("a window was created in check mode");
 
-            ConsoleOutput.Line($"check ok: rendered {frame.PixelWidth}x{frame.PixelHeight} table offscreen, centre pixel {centre}");
+            ConsoleOutput.Line($"check ok: rendered {frame.PixelWidth}x{frame.PixelHeight} table offscreen; felt {felt}, card {ivory}, pip {spade}");
             return 0;
         }
         catch (Exception ex)
@@ -47,8 +57,9 @@ public static class HeadlessModes
         }
     }
 
-    private static Color ReadPixel(BitmapSource bmp, int x, int y)
+    private static Color ReadPixel(BitmapSource bmp, Point p)
     {
+        int x = (int)p.X, y = (int)p.Y;
         var px = new byte[4];
         bmp.CopyPixels(new Int32Rect(x, y, 1, 1), px, 4, 0);
         return Color.FromArgb(px[3], px[2], px[1], px[0]);

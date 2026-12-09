@@ -21,17 +21,17 @@ public partial class App : Application
         catch (ArgumentException ex)
         {
             ConsoleOutput.Error(ex.Message);
-            Exit(2);
+            ExitWith(2);
             return;
         }
 
         switch (options.Mode)
         {
             case LaunchMode.Check:
-                Exit(HeadlessModes.RunCheck());
+                ExitWith(HeadlessModes.RunCheck());
                 break;
             case LaunchMode.Frames:
-                Exit(HeadlessModes.RunFrames(options.FramesDirectory!));
+                ExitWith(HeadlessModes.RunFrames(options.FramesDirectory!));
                 break;
             default:
                 ShutdownMode = ShutdownMode.OnMainWindowClose;
@@ -41,7 +41,7 @@ public partial class App : Application
         }
     }
 
-    private void Exit(int code)
+    private void ExitWith(int code)
     {
         Environment.ExitCode = code;
         Shutdown(code);
