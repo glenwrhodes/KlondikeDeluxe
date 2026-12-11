@@ -9,7 +9,7 @@
   around in the repo) can never end up in it.
 
 .EXAMPLE
-  ./.github/scripts/pack.ps1 -Version 0.1.0 -OutDir dist
+  ./.github/scripts/pack.ps1 -Version 0.2.0 -OutDir dist
 #>
 param(
     [Parameter(Mandatory)] [string] $Version,

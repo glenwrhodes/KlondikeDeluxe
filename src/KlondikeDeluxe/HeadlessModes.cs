@@ -44,6 +44,7 @@ public static class HeadlessModes
     {
         try
         {
+            var total = System.Diagnostics.Stopwatch.StartNew();
             var game = GameState.Deal(seed);
             if (game.AllCards().Distinct().Count() != Deck.Size)
                 return Fail("the deal does not hold 52 different cards");
@@ -108,12 +109,17 @@ public static class HeadlessModes
             if (CheckAuto(game) is { } autoProblem)
                 return Fail(autoProblem);
 
+            // How long each part takes, so a slow build machine shows where the time goes.
+            double checksSeconds = total.Elapsed.TotalSeconds;
             var scripts = new List<string>();
+            var scriptTimes = new List<string>();
             foreach (var name in FrameScripts.Names)
             {
-                if (CheckScript(name) is { } scriptProblem)
+                var scriptTimer = System.Diagnostics.Stopwatch.StartNew();
+                if (CheckScript(name, out var film) is { } scriptProblem)
                     return Fail($"script '{name}': {scriptProblem}");
                 scripts.Add(name);
+                scriptTimes.Add($"{name} {scriptTimer.Elapsed.TotalSeconds:F1} (game #{film.Seed}, {film.Seconds:F1} s of film)");
             }
 
             if (Application.Current.Windows.Count != 0)
@@ -130,6 +136,7 @@ public static class HeadlessModes
                 $"HINT lights a legal move (found in {hintMs} ms) and says when there are none; " +
                 $"AUTO waits for every card to be face up, then finishes the game; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
+            ConsoleOutput.Line($"check took {total.Elapsed.TotalSeconds:F0} s: table checks {checksSeconds:F1} s; scripts (s): {string.Join("; ", scriptTimes)}");
             return 0;
         }
         catch (Exception ex)
@@ -573,7 +580,8 @@ public static class HeadlessModes
     /// Replays a script on its own deal through the pointer methods, without saving frames,
     /// and checks the game ends in the position the script promises, with nothing still moving.
     /// </summary>
-    private static string? CheckScript(string name)
+    /// <param name="film">The deal the script plays without --seed, and how long its recording runs.</param>
+    private static string? CheckScript(string name, out (int Seed, double Seconds) film)
     {
         var game = GameState.Deal(FrameScripts.PreferredSeed(name) ?? DefaultSeed);
         var clock = new ManualClock();
@@ -581,6 +589,7 @@ public static class HeadlessModes
         OffscreenRenderer.Render(view);
         var script = FrameScripts.Build(name, game, new TableLayout(view.RenderSize));
         script.Prepare(view);
+        film = (game.Seed, (double)script.FrameCount / FrameScripts.FramesPerSecond);
 
         Play(view, clock, script, onFrame: null);
         clock.Now = script.Duration;
