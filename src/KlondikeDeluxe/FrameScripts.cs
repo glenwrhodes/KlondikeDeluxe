@@ -48,6 +48,7 @@ public static class FrameScripts
         ["finish"] = new(FinishDemo, Suits: state => FinishStart(state) is not null,
                          Prefers: state => FinishStart(state) is { } start && CardsLeft(start) >= 30 && start.Stock.Count + start.Waste.Count >= 6),
         ["cascade"] = new(CascadeDemo),
+        ["newgame"] = new(NewGameDemo, Suits: state => HintPlan(state) is not null, Prefers: state => HintPlan(state, varied: true) is not null),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -291,6 +292,34 @@ public static class FrameScripts
             current = Rules.Apply(current, hint);
         }
         return new FrameScript("hint", t + 0.4, events, Expected: current);
+    }
+
+    /// <summary>
+    /// The status panel at work: three moves (the clock starts with the first, and MOVES
+    /// counts up), UNDO (which counts as a move too), a pause while the clock runs on, then
+    /// NEW: the next game is dealt and the panel starts again from GAME #next, 0 moves, 0:00.
+    /// </summary>
+    private static FrameScript NewGameDemo(GameState state, TableLayout layout)
+    {
+        var moves = HintPlan(state)
+            ?? throw new InvalidOperationException("This deal doesn't have three hints in a row; try another --seed, or leave --seed out.");
+        var events = new List<PointerEvent>();
+
+        var current = state;
+        double t = 1.0;   // a moment on the fresh deal: 0 moves, 0:00
+        foreach (var move in moves)
+        {
+            t = AddPlay(events, t, current, move, layout, beat: 0.6);
+            current = Rules.Apply(current, move);
+        }
+
+        var undo = layout.UndoButtonRect;
+        AddClick(events, t, new Point(undo.X + undo.Width * 0.5, undo.Y + undo.Height * 0.5));
+        t += 2.6;   // the move flies back, and the clock ticks on
+
+        var button = layout.NewButtonRect;
+        AddClick(events, t, new Point(button.X + button.Width * 0.5, button.Y + button.Height * 0.5));
+        return new FrameScript("newgame", t + 2.0, events, Expected: GameState.Deal(state.Seed + 1));
     }
 
     /// <summary>

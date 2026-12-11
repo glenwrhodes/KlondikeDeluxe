@@ -19,6 +19,9 @@ public sealed class GameHistory
     /// <summary>How many moves can be undone.</summary>
     public int Count => _played.Count;
 
+    /// <summary>The move counter the player sees: every move played, and every one taken back, counts one.</summary>
+    public int MovesMade { get; private set; }
+
     public bool CanUndo => _played.Count > 0;
 
     /// <summary>Play a legal move and remember it. Throws if the move is not legal.</summary>
@@ -27,6 +30,7 @@ public sealed class GameHistory
         var next = Rules.Apply(Current, move);
         _played.Add(new PlayedMove(Current, move));
         Current = next;
+        MovesMade++;
         return next;
     }
 
@@ -37,6 +41,7 @@ public sealed class GameHistory
         var last = _played[^1];
         _played.RemoveAt(_played.Count - 1);
         Current = last.Before;
+        MovesMade++;
         return last;
     }
 }

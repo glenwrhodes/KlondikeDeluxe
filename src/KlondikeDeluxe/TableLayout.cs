@@ -53,6 +53,20 @@ public sealed class TableLayout
     public Rect UndoButtonRect => ButtonRect(0);
     public Rect HintButtonRect => ButtonRect(1);
     public Rect AutoButtonRect => ButtonRect(2);
+    public Rect NewButtonRect => ButtonRect(3);
+
+    /// <summary>
+    /// The status panel (game number, moves, time): in the left-hand margin, mirroring the
+    /// buttons on the right, as wide as a button and as tall as a card.
+    /// </summary>
+    public Rect StatusRect
+    {
+        get
+        {
+            double width = ButtonRect(0).Width;
+            return new Rect((_left - width) / 2, _topY, width, CardHeight);
+        }
+    }
 
     /// <summary>A plaque for short messages ("NO MOVES LEFT"), centred low on the table.</summary>
     public Rect MessageRect

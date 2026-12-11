@@ -46,8 +46,34 @@ public sealed class TableView : FrameworkElement
     /// <summary>Picks the next deal's number once a game is won and the player clicks for another. Random unless set.</summary>
     public Func<GameState, int> NextSeed { get; set; } = _ => Random.Shared.Next(1, 1_000_000);
 
-    /// <summary>Raised when a new game is dealt after a win.</summary>
+    /// <summary>Raised when a new game is dealt (the NEW button, F2, or a click after a win).</summary>
     public event Action<GameState>? NewGameDealt;
+
+    // The game clock: it starts with the first move and stops when the game is won.
+    private double? _startedAt, _stoppedAt;
+    private double _newFlashAt = double.NegativeInfinity;
+
+    /// <summary>The move counter shown in the status panel: every move made, and every one taken back.</summary>
+    public int MovesMade => _history?.MovesMade ?? 0;
+
+    /// <summary>Seconds played so far: from the first move until the game is won.</summary>
+    public double ElapsedSeconds => _startedAt is { } start ? (_stoppedAt ?? Clock.Now) - start : 0;
+
+    /// <summary>True while the game clock is counting (the window redraws the panel as it ticks).</summary>
+    public bool ClockRunning => _startedAt is not null && _stoppedAt is null;
+
+    /// <summary>
+    /// Give up on this game and deal another (the NEW button, or F2). Not while auto-complete
+    /// is sending cards up or a card is in the hand. Returns true if a new game was dealt.
+    /// </summary>
+    public bool NewGame()
+    {
+        if (_state is null || _drag.IsHeld || IsAutoCompleting) return false;
+        DealNewGame();
+        _newFlashAt = Clock.Now;
+        Redraw();
+        return true;
+    }
 
     /// <summary>When the win cascade starts and ends on <see cref="Clock"/>; null until the game is won.</summary>
     public double? CascadeStartsAt => _cascade?.StartsAt;
@@ -143,6 +169,7 @@ public sealed class TableView : FrameworkElement
             _autoFlyers.Clear();
             _cascade = null;
             _hintAt = double.NegativeInfinity;
+            _startedAt = _stoppedAt = null;
             _autoOfferedAt = value is not null && AutoComplete.CanFinish(value) ? Clock.Now : double.NegativeInfinity;
             InvalidateVisual();
         }
@@ -238,10 +265,14 @@ public sealed class TableView : FrameworkElement
         _hintAt = double.NegativeInfinity;
         bool couldFinish = AutoComplete.CanFinish(_state!);
         _state = _history!.Play(move);
+        _startedAt ??= Clock.Now;
         if (!couldFinish && AutoComplete.CanFinish(_state))
             _autoOfferedAt = Clock.Now;   // the last card has turned over: AUTO lights up
         if (Rules.IsWon(_state))
+        {
+            _stoppedAt = Clock.Now;
             _cascade = new CascadePlayer(_state, new TableLayout(RenderSize), (landsAt ?? Clock.Now) + CascadePause);
+        }
         return _state;
     }
 
@@ -304,7 +335,7 @@ public sealed class TableView : FrameworkElement
             _autoFlyers.RemoveAll(f => now >= f.StartsAt + AutoFlySeconds);
             return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0 || _autoQueue.Count > 0 || _autoFlyers.Count > 0
                 || (_cascade is not null && now < _cascade.EndsAt)
-                || now < Math.Max(Math.Max(_undoFlashAt, _hintFlashAt), _autoFlashAt) + ButtonFlashSeconds
+                || now < Math.Max(Math.Max(_undoFlashAt, _hintFlashAt), Math.Max(_autoFlashAt, _newFlashAt)) + ButtonFlashSeconds
                 || now < _hintAt + HintSeconds
                 || (now < _autoOfferedAt + HintSeconds && _autoQueue.Count == 0 && _state is not null && AutoComplete.CanFinish(_state));
         }
@@ -337,15 +368,21 @@ public sealed class TableView : FrameworkElement
         var layout = new TableLayout(RenderSize);
 
         // Won: once the cascade has begun, a click anywhere deals the next game (cutting the
-        // cascade short if it is still running). Before that, only UNDO still works.
+        // cascade short if it is still running). Before that, only UNDO and NEW still work.
         if (_cascade is not null)
         {
-            if (CascadeStarted) DealNewGame();
+            if (CascadeStarted || layout.NewButtonRect.Contains(p)) NewGame();
             else if (layout.UndoButtonRect.Contains(p)) Undo();
             _lastPress = null;
             return;
         }
 
+        if (layout.NewButtonRect.Contains(p))
+        {
+            _lastPress = null;
+            NewGame();
+            return;
+        }
         if (layout.AutoButtonRect.Contains(p))
         {
             _lastPress = null;
@@ -453,6 +490,12 @@ public sealed class TableView : FrameworkElement
         _autoFlyers.Clear();
         _cascade = null;   // taking back the winning move: no cascade after all
         _hintAt = double.NegativeInfinity;
+        if (_stoppedAt is { } stopped)
+        {
+            // Not won after all: the clock carries on from where it stopped.
+            _startedAt += now - stopped;
+            _stoppedAt = null;
+        }
 
         if (move.From.Kind == PileKind.Stock)
         {
@@ -697,6 +740,8 @@ public sealed class TableView : FrameworkElement
         if (canAuto && offered < HintSeconds)   // it has just become possible: make the button glow
             DrawGlow(dc, layout.AutoButtonRect, layout.CardWidth,
                 Math.Min(Easing.Clamp01(offered / 0.15), Easing.Clamp01((HintSeconds - offered) / 0.35)), offered / GlowPulseSeconds % 1);
+        DrawButton(dc, layout.NewButtonRect, "NEW", _autoQueue.Count == 0, flash: 1 - (now - _newFlashAt) / ButtonFlashSeconds);
+        DrawStatus(dc, layout.StatusRect);
 
         foreach (var flip in _flips)
         {
@@ -873,6 +918,54 @@ public sealed class TableView : FrameworkElement
         foreach (double x in new[] { r.Left + inset, r.Right - inset })
             dc.DrawGeometry(Deco.LabelGold, null, Deco.Polygon(x, cy - d, x + d, cy, x, cy + d, x - d, cy));
         dc.Pop();
+    }
+
+    private static readonly Brush StatusValue = Deco.Solid(Color.FromRgb(0xF6, 0xEE, 0xD8));
+
+    /// <summary>"0:42", or "1:02:42" after an hour.</summary>
+    public static string FormatTime(double seconds)
+    {
+        var t = TimeSpan.FromSeconds(Math.Floor(Math.Max(seconds, 0)));
+        return t.TotalHours >= 1 ? $"{(int)t.TotalHours}:{t.Minutes:00}:{t.Seconds:00}" : $"{t.Minutes}:{t.Seconds:00}";
+    }
+
+    /// <summary>
+    /// The status panel: navy, framed in gold like the buttons, with three rows, each a small
+    /// gold label over its value: the game number, the moves made, and the time played.
+    /// </summary>
+    private void DrawStatus(DrawingContext dc, Rect r)
+    {
+        double edge = r.Width * 0.02, radius = r.Width * 0.065;
+        dc.DrawRoundedRectangle(ButtonFill, new Pen(Deco.Gold, edge * 1.2), r, radius, radius);
+        var inner = r;
+        inner.Inflate(-edge * 2.4, -edge * 2.4);
+        dc.DrawRoundedRectangle(null, new Pen(Deco.Gold, edge * 0.5), inner, radius * 0.6, radius * 0.6);
+
+        var rows = new (string Label, string Value)[]
+        {
+            ("GAME", $"#{_state!.Seed}"),
+            ("MOVES", MovesMade.ToString()),
+            ("TIME", FormatTime(ElapsedSeconds)),
+        };
+        double rowHeight = inner.Height / rows.Length, cx = r.X + r.Width / 2;
+        double labelSize = rowHeight * 0.23, valueSize = rowHeight * 0.48;
+        // Line every value up on the digits, whatever they are, so the numbers don't jump about.
+        var digits = Deco.Text("0123456789#:", Deco.ButtonFace, valueSize, out _).Bounds;
+        var capitals = Deco.Text("GAMESTIOV", Deco.ButtonFace, labelSize, out _).Bounds;
+        for (int i = 0; i < rows.Length; i++)
+        {
+            double top = inner.Y + i * rowHeight;
+            Deco.DrawTrackedText(dc, rows[i].Label, Deco.LabelGold, labelSize, tracking: labelSize * 0.3, centreX: cx,
+                top: top + rowHeight * 0.25 - (capitals.Top + capitals.Height / 2), face: Deco.ButtonFace);
+            Deco.DrawTrackedText(dc, rows[i].Value, StatusValue, valueSize, tracking: valueSize * 0.06, centreX: cx,
+                top: top + rowHeight * 0.62 - (digits.Top + digits.Height / 2), face: Deco.ButtonFace);
+            if (i > 0)   // a thin gold rule between rows, with a diamond in the middle
+            {
+                double y = top, half = inner.Width * 0.3, d = labelSize * 0.25;
+                dc.DrawLine(new Pen(Deco.Gold, edge * 0.4), new Point(cx - half, y), new Point(cx + half, y));
+                dc.DrawGeometry(Deco.LabelGold, null, Deco.Polygon(cx, y - d, cx + d, y, cx, y + d, cx - d, y));
+            }
+        }
     }
 
     /// <summary>Felt and every resting card, leaving out the ones in <paramref name="hidden"/>.</summary>

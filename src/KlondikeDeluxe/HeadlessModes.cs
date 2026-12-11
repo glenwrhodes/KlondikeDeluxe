@@ -67,6 +67,9 @@ public static class HeadlessModes
             if (CheckUndo(game) is { } undoProblem)
                 return Fail(undoProblem);
 
+            if (CheckStatus(game) is { } statusProblem)
+                return Fail(statusProblem);
+
             var hintTimer = System.Diagnostics.Stopwatch.StartNew();
             Hint.Find(game);
             long hintMs = hintTimer.ElapsedMilliseconds;
@@ -92,6 +95,7 @@ public static class HeadlessModes
                 $"stock clicks through all {game.Stock.Count} cards and turns the waste back over; " +
                 $"double-clicking the last king up wins, the cards cascade off leaving trails, then the banner, and a click deals again; " +
                 $"UNDO takes a draw back; " +
+                $"the status panel counts moves and undos, times the game from the first move to the win, and NEW starts it again; " +
                 $"HINT lights a legal move (found in {hintMs} ms) and says when there are none; " +
                 $"AUTO waits for every card to be face up, then finishes the game; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
@@ -316,6 +320,70 @@ public static class HeadlessModes
         if (!IsNavy(ReadPixel(done, CardPainter.DesignToTarget(layout.StockRect, new Point(40, 175)))))
             return "the stock does not show a card back after undoing the draw";
         if (view.CanUndo) return "UNDO is still offered with every move taken back";
+        return null;
+    }
+
+    /// <summary>
+    /// The status panel and NEW: the panel shows in the left margin; the clock waits for the
+    /// first move, then runs; moves and undos both count; winning stops the clock and undoing
+    /// the win starts it again; NEW deals the next game with the counters back at zero.
+    /// Returns a problem description, or null if all is well.
+    /// </summary>
+    private static string? CheckStatus(GameState game)
+    {
+        var clock = new ManualClock();
+        var view = new TableView { State = game, Clock = clock, NextSeed = _ => 99 };
+        var layout = new TableLayout(new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight));
+        OffscreenRenderer.Render(view);
+        GameState? dealt = null;
+        view.NewGameDealt += next => dealt = next;
+
+        void Click(Point p, double wait)
+        {
+            view.PointerDown(p);
+            view.PointerUp(p);
+            clock.Now += wait;
+        }
+        static Point Centre(Rect r) => new(r.X + r.Width / 2, r.Y + r.Height / 2);
+
+        var status = layout.StatusRect;
+        if (!IsNavy(ReadPixel(Snapshot(view), new Point(status.X + status.Width * 0.08, status.Y + status.Height * 0.45))))
+            return "no status panel in the left margin";
+
+        clock.Now += 3;
+        if (view.MovesMade != 0 || view.ElapsedSeconds != 0 || view.ClockRunning)
+            return "the clock or the move counter started before the first move";
+
+        double firstMove = clock.Now;
+        Click(Centre(layout.StockRect), TableView.DealSeconds + 0.05);
+        if (view.MovesMade != 1 || !view.ClockRunning) return $"a draw did not count as a move and start the clock (moves {view.MovesMade})";
+        clock.Now += 5;
+        if (Math.Abs(view.ElapsedSeconds - (clock.Now - firstMove)) > 1e-9) return $"the clock shows {view.ElapsedSeconds:0.00} s, not the time since the first move";
+        Click(Centre(layout.UndoButtonRect), TableView.DealSeconds + 0.05);
+        if (view.MovesMade != 2) return $"UNDO did not count as a move (moves {view.MovesMade})";
+
+        // Winning stops the clock; taking the winning move back starts it again from there.
+        view.State = FrameScripts.OneKingFromWon(5);
+        Click(Centre(layout.StockRect), 1);   // nothing to draw: not a move, and the clock stays stopped
+        if (view.MovesMade != 0 || view.ClockRunning) return "a click on an empty stock and waste counted as a move";
+        var king = layout.TableauCardRects(0, view.State!.Tableau[0])[^1];
+        var kingAt = new Point(king.X + king.Width / 2, king.Y + king.Height * 0.55);
+        Click(kingAt, 0.1);
+        Click(kingAt, 0.1);
+        if (!Rules.IsWon(view.State!)) return "double-clicking the last king did not win";
+        double atWin = view.ElapsedSeconds;
+        if (view.ClockRunning) return "the clock still runs after the win";
+        clock.Now += 0.2;
+        if (view.ElapsedSeconds != atWin) return "the clock moved on after the win";
+        Click(Centre(layout.UndoButtonRect), 0.3);
+        if (!view.ClockRunning || Math.Abs(view.ElapsedSeconds - (atWin + 0.3)) > 1e-9)
+            return "undoing the winning move did not start the clock again from where it stopped";
+
+        // NEW deals the next game, with everything back at zero.
+        Click(Centre(layout.NewButtonRect), 0.1);
+        if (view.State?.Seed != 99 || dealt?.Seed != 99) return "NEW did not deal the next game";
+        if (view.MovesMade != 0 || view.ElapsedSeconds != 0 || view.ClockRunning) return "NEW did not set the moves and the clock back to zero";
+        if (view.CanUndo) return "UNDO is offered straight after NEW";
         return null;
     }
 

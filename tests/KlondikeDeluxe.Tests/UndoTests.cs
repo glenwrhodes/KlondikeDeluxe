@@ -57,6 +57,23 @@ public class UndoTests
     }
 
     [Fact]
+    public void TheMoveCounter_CountsEveryMoveAndEveryUndo()
+    {
+        var history = new GameHistory(GameState.Deal(1));
+        Assert.Equal(0, history.MovesMade);
+
+        history.Play(Move.Draw);
+        history.Play(Move.Draw);
+        history.Undo();
+        Assert.Equal(3, history.MovesMade);
+        Assert.Equal(1, history.Count);
+
+        history.Undo();
+        history.Undo();   // nothing left to take back: not a move
+        Assert.Equal(4, history.MovesMade);
+    }
+
+    [Fact]
     public void UndoingAMoveThatTurnedACardOver_TurnsItFaceDownAgain()
     {
         var history = new GameHistory(Board.Tableau("[K♠] 7♥", "8♣"));
