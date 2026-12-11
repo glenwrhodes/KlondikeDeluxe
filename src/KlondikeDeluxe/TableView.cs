@@ -38,6 +38,33 @@ public sealed class TableView : FrameworkElement
     /// </summary>
     public const double AutoStartDelay = 0.15, AutoFlySeconds = 0.42, AutoUpGap = 0.11, AutoDrawGap = 0.16;
 
+    /// <summary>How long after the winning card lands the cascade begins.</summary>
+    public const double CascadePause = 0.5;
+
+    private CascadePlayer? _cascade;
+
+    /// <summary>Picks the next deal's number once a game is won and the player clicks for another. Random unless set.</summary>
+    public Func<GameState, int> NextSeed { get; set; } = _ => Random.Shared.Next(1, 1_000_000);
+
+    /// <summary>Raised when a new game is dealt after a win.</summary>
+    public event Action<GameState>? NewGameDealt;
+
+    /// <summary>When the win cascade starts and ends on <see cref="Clock"/>; null until the game is won.</summary>
+    public double? CascadeStartsAt => _cascade?.StartsAt;
+    public double? CascadeEndsAt => _cascade?.EndsAt;
+
+    /// <summary>Where the last cascading card was last seen whole on the table (for --check). Null until the game is won.</summary>
+    public Rect? LastCascadeCopy => _cascade?.LastCopyOnTable();
+
+    private bool CascadeStarted => _cascade is not null && Clock.Now >= _cascade.StartsAt;
+
+    /// <summary>Deal the next game (after a win): a fresh table, a fresh history.</summary>
+    private void DealNewGame()
+    {
+        State = GameState.Deal(NextSeed(_state!));
+        NewGameDealt?.Invoke(_state!);
+    }
+
     /// <summary>A card flying up to a foundation during auto-complete, from where it lay.</summary>
     private sealed record AutoFlyer(Card Card, Rect From, int Foundation, double StartsAt);
 
@@ -114,6 +141,7 @@ public sealed class TableView : FrameworkElement
             _flights.Clear();
             _autoQueue.Clear();
             _autoFlyers.Clear();
+            _cascade = null;
             _hintAt = double.NegativeInfinity;
             _autoOfferedAt = value is not null && AutoComplete.CanFinish(value) ? Clock.Now : double.NegativeInfinity;
             InvalidateVisual();
@@ -181,7 +209,7 @@ public sealed class TableView : FrameworkElement
             {
                 var from = layout.TopCardRect(_state!, move.From);
                 var card = move.From.Kind == PileKind.Waste ? _state!.Waste[^1] : _state!.Tableau[move.From.Index][^1].Card;
-                Play(move);
+                Play(move, landsAt: next.At + AutoFlySeconds);
                 if (move.From.Kind == PileKind.Waste)
                     _flights.RemoveAll(f => f.To == PileKind.Waste);
                 _autoFlyers.Add(new AutoFlyer(card, from, move.To.Index, next.At));
@@ -204,13 +232,16 @@ public sealed class TableView : FrameworkElement
     private bool HintShowing => Clock.Now < _hintAt + HintSeconds;
 
     /// <summary>Play a legal move, remembering it so it can be undone. Ends any hint.</summary>
-    private GameState Play(Move move)
+    /// <remarks><paramref name="landsAt"/> is when the moved card comes to rest: if it wins the game, the cascade follows that.</remarks>
+    private GameState Play(Move move, double? landsAt = null)
     {
         _hintAt = double.NegativeInfinity;
         bool couldFinish = AutoComplete.CanFinish(_state!);
         _state = _history!.Play(move);
         if (!couldFinish && AutoComplete.CanFinish(_state))
             _autoOfferedAt = Clock.Now;   // the last card has turned over: AUTO lights up
+        if (Rules.IsWon(_state))
+            _cascade = new CascadePlayer(_state, new TableLayout(RenderSize), (landsAt ?? Clock.Now) + CascadePause);
         return _state;
     }
 
@@ -272,6 +303,7 @@ public sealed class TableView : FrameworkElement
             AdvanceAuto(now);
             _autoFlyers.RemoveAll(f => now >= f.StartsAt + AutoFlySeconds);
             return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0 || _autoQueue.Count > 0 || _autoFlyers.Count > 0
+                || (_cascade is not null && now < _cascade.EndsAt)
                 || now < Math.Max(Math.Max(_undoFlashAt, _hintFlashAt), _autoFlashAt) + ButtonFlashSeconds
                 || now < _hintAt + HintSeconds
                 || (now < _autoOfferedAt + HintSeconds && _autoQueue.Count == 0 && _state is not null && AutoComplete.CanFinish(_state));
@@ -303,6 +335,16 @@ public sealed class TableView : FrameworkElement
         if (_state is null || _drag.IsHeld || IsAutoCompleting) return;
         double now = Clock.Now;
         var layout = new TableLayout(RenderSize);
+
+        // Won: once the cascade has begun, a click anywhere deals the next game (cutting the
+        // cascade short if it is still running). Before that, only UNDO still works.
+        if (_cascade is not null)
+        {
+            if (CascadeStarted) DealNewGame();
+            else if (layout.UndoButtonRect.Contains(p)) Undo();
+            _lastPress = null;
+            return;
+        }
 
         if (layout.AutoButtonRect.Contains(p))
         {
@@ -382,7 +424,7 @@ public sealed class TableView : FrameworkElement
             (start, lift) = (moving.Rects[0], moving.Lift);
 
         bool uncovers = Rules.Uncovers(state, move);
-        Play(move);
+        Play(move, landsAt: now + DragController.SendSeconds);
         if (uncovers)
             _flips.Add(new CardFlip(from.Index, _state!.Tableau[from.Index][^1].Card, now + DragController.SendSeconds * 0.5));
         if (from.Kind == PileKind.Waste)
@@ -400,7 +442,7 @@ public sealed class TableView : FrameworkElement
     /// </summary>
     public bool Undo()
     {
-        if (_history is not { CanUndo: true } || _drag.IsHeld || IsAutoCompleting) return false;
+        if (_history is not { CanUndo: true } || _drag.IsHeld || IsAutoCompleting || CascadeStarted) return false;
         double now = Clock.Now;
         var layout = new TableLayout(RenderSize);
         var after = _state!;
@@ -408,6 +450,8 @@ public sealed class TableView : FrameworkElement
         var before = _history.Current;
         _flips.Clear();
         _flights.Clear();
+        _autoFlyers.Clear();
+        _cascade = null;   // taking back the winning move: no cascade after all
         _hintAt = double.NegativeInfinity;
 
         if (move.From.Kind == PileKind.Stock)
@@ -502,7 +546,7 @@ public sealed class TableView : FrameworkElement
             if (Rules.IsLegal(_state, move))
             {
                 bool uncovers = Rules.Uncovers(_state, move);
-                Play(move);
+                Play(move, landsAt: now + DragController.SettleSeconds);
                 settle = target;
                 if (uncovers)
                     _flips.Add(new CardFlip(source.Index, _state!.Tableau[source.Index][^1].Card, now + FlipDelay));
@@ -591,7 +635,7 @@ public sealed class TableView : FrameworkElement
             packed |= (long)Waste << 35;
             packed |= (long)Stock << 41;
             for (int f = 0; f < Foundations.Length; f++)
-                packed |= (long)Math.Min(Foundations[f], 7) << (47 + f * 3);
+                packed |= (long)Math.Min(Foundations[f], 15) << (47 + f * 4);
             return packed;
         }
     }
@@ -631,12 +675,21 @@ public sealed class TableView : FrameworkElement
         foreach (var flyer in _autoFlyers)
             hidden.Add(Pile.Foundation(flyer.Foundation), 1);
 
+        bool cascading = _cascade is not null && now >= _cascade.StartsAt;
+        if (cascading)
+            for (int f = 0; f < GameState.FoundationCount; f++)
+                hidden.Add(Pile.Foundation(f), _cascade!.LaunchedFrom(f, now));
+
         if (StaticLayerScale is { } scale)
             dc.DrawImage(StaticLayer(layout, hidden, scale), new Rect(RenderSize));
         else
             DrawStatic(dc, layout, hidden);
 
-        DrawButton(dc, layout.UndoButtonRect, "UNDO", CanUndo && _autoQueue.Count == 0, flash: 1 - (now - _undoFlashAt) / ButtonFlashSeconds);
+        // The cascade's trails lie over the table, under the buttons, which stay readable.
+        if (cascading)
+            _cascade!.Draw(dc, now, StaticLayerScale ?? VisualTreeHelper.GetDpi(this).DpiScaleX);
+
+        DrawButton(dc, layout.UndoButtonRect, "UNDO", CanUndo && _autoQueue.Count == 0 && !cascading, flash: 1 - (now - _undoFlashAt) / ButtonFlashSeconds);
         DrawButton(dc, layout.HintButtonRect, "HINT", CanHint, flash: 1 - (now - _hintFlashAt) / ButtonFlashSeconds);
         bool canAuto = CanAutoComplete;
         DrawButton(dc, layout.AutoButtonRect, "AUTO", canAuto, flash: 1 - (now - _autoFlashAt) / ButtonFlashSeconds);
@@ -698,7 +751,7 @@ public sealed class TableView : FrameworkElement
             for (int i = 0; i < m.Rects.Length; i++)
                 DrawLifted(dc, _drag.Cards[i], m.Rects[i], m.Lift);
 
-        if (Rules.IsWon(_state) && !_drag.IsActive && _autoFlyers.Count == 0)
+        if (_cascade is not null && now >= _cascade.EndsAt)
             DrawWinBanner(dc);
     }
 
@@ -778,6 +831,16 @@ public sealed class TableView : FrameworkElement
         var bounds = Deco.Text(Text, Deco.LegendFace, size, out _).Bounds;
         Deco.DrawTrackedText(dc, Text, Deco.Gold, size, tracking: size * 0.18, centreX: panel.X + panel.Width / 2,
             top: panel.Y + panel.Height / 2 - (bounds.Top + bounds.Height / 2));
+
+        // Under the panel, on the felt: what to do next.
+        const string Next = "CLICK FOR A NEW GAME";
+        double small = h * 0.024;
+        var plate = new Rect(w * 0.37, panel.Bottom + h * 0.02, w * 0.26, small * 2.1);
+        dc.DrawRoundedRectangle(Deco.Solid(Color.FromArgb(0xC8, Deco.NavyColor.R, Deco.NavyColor.G, Deco.NavyColor.B)), null,
+            plate, plate.Height / 2, plate.Height / 2);
+        var nextBounds = Deco.Text(Next, Deco.ButtonFace, small, out _).Bounds;
+        Deco.DrawTrackedText(dc, Next, Deco.LabelGold, small, tracking: small * 0.22, centreX: w / 2,
+            top: plate.Y + plate.Height / 2 - (nextBounds.Top + nextBounds.Height / 2), face: Deco.ButtonFace);
     }
 
     private static readonly Brush ButtonFill = Deco.Solid(Color.FromArgb(0xF0, Deco.NavyColor.R, Deco.NavyColor.G, Deco.NavyColor.B));

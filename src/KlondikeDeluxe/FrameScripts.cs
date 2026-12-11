@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Windows;
 using Klondike.Core;
 
@@ -46,6 +47,7 @@ public static class FrameScripts
         // Any deal it can win will do; without --seed, it picks one that leaves plenty to finish, stock included.
         ["finish"] = new(FinishDemo, Suits: state => FinishStart(state) is not null,
                          Prefers: state => FinishStart(state) is { } start && CardsLeft(start) >= 30 && start.Stock.Count + start.Waste.Count >= 6),
+        ["cascade"] = new(CascadeDemo),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -190,8 +192,45 @@ public static class FrameScripts
             current = Rules.Apply(current, move);
         }
 
-        // Hold on the win banner for a few seconds.
-        return new FrameScript("game", t + 3.0, events, Expected: current);
+        // Then the cascade, and a few seconds on the win banner.
+        return new FrameScript("game", t + TableView.CascadePause + CascadePlayer.Duration(current, layout) + 2.5, events, Expected: current);
+    }
+
+    /// <summary>
+    /// A game one card from won: the king of clubs alone in column 1, everything else up.
+    /// Its number is <paramref name="seed"/>, which also shapes the cascade that follows the win.
+    /// </summary>
+    public static GameState OneKingFromWon(int seed)
+    {
+        static ImmutableList<Card> UpTo(Suit suit, Rank top) =>
+            Enumerable.Range(1, (int)top).Select(r => new Card((Rank)r, suit)).ToImmutableList();
+
+        var king = new Card(Rank.King, Suit.Clubs);
+        return new GameState(seed, [], [],
+            [UpTo(Suit.Spades, Rank.King), UpTo(Suit.Hearts, Rank.King), UpTo(Suit.Clubs, Rank.Queen), UpTo(Suit.Diamonds, Rank.King)],
+            Enumerable.Range(0, GameState.TableauColumns)
+                .Select(c => c == 0 ? ImmutableList.Create(new TableauCard(king, FaceUp: true)) : ImmutableList<TableauCard>.Empty)
+                .ToImmutableArray());
+    }
+
+    /// <summary>
+    /// The last king is double-clicked up, the cards cascade off the foundations, the win
+    /// banner shows, and a click deals the next game (the next number up, when recording).
+    /// </summary>
+    private static FrameScript CascadeDemo(GameState state, TableLayout layout)
+    {
+        var start = OneKingFromWon(state.Seed);
+        var king = layout.TableauCardRects(0, start.Tableau[0])[^1];
+        var events = new List<PointerEvent>();
+
+        double second = AddDoubleClick(events, 1.0, new Point(king.X + king.Width * 0.5, king.Y + king.Height * 0.55));
+        var won = Rules.Apply(start, new Move(Pile.Tableau(0), Pile.Foundation(2)));
+        double ends = second + DragController.SendSeconds + TableView.CascadePause + CascadePlayer.Duration(won, layout);
+
+        double click = ends + 2.5;   // a moment on the banner
+        var size = layout.TableSize;
+        AddClick(events, click, new Point(size.Width * 0.5, size.Height * 0.8));
+        return new FrameScript("cascade", click + 1.5, events, Expected: GameState.Deal(state.Seed + 1), Start: start);
     }
 
     /// <summary>
@@ -210,7 +249,8 @@ public static class FrameScripts
         const double Press = 1.8;   // long enough to see the table and AUTO lighting up
         AddClick(events, Press, new Point(button.X + button.Width * 0.5, button.Y + button.Height * 0.5));
         var won = moves.Aggregate(start, Rules.Apply);
-        return new FrameScript("finish", Press + TableView.AutoStartDelay + ends + 3.0, events, Expected: won, Start: start);
+        double cascade = TableView.CascadePause + CascadePlayer.Duration(won, layout);
+        return new FrameScript("finish", Press + TableView.AutoStartDelay + ends + cascade + 2.5, events, Expected: won, Start: start);
     }
 
     /// <summary>

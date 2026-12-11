@@ -90,7 +90,8 @@ public static class HeadlessModes
             ConsoleOutput.Line($"check ok: dealt game #{seed} and rendered {frame.PixelWidth}x{frame.PixelHeight} offscreen; " +
                 $"felt {felt}, stock {stock}, face-down {hidden}, face-up {top}; drag picks up, carries and returns home; " +
                 $"stock clicks through all {game.Stock.Count} cards and turns the waste back over; " +
-                $"double-clicking the last king up shows the win; UNDO takes a draw back; " +
+                $"double-clicking the last king up wins, the cards cascade off leaving trails, then the banner, and a click deals again; " +
+                $"UNDO takes a draw back; " +
                 $"HINT lights a legal move (found in {hintMs} ms) and says when there are none; " +
                 $"AUTO waits for every card to be face up, then finishes the game; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
@@ -181,23 +182,9 @@ public static class HeadlessModes
         return null;
     }
 
-    /// <summary>A game one card from won: the king of clubs alone in column 1, everything else up.</summary>
-    private static GameState OneKingFromWon()
-    {
-        static ImmutableList<Card> UpTo(Suit suit, Rank top) =>
-            Enumerable.Range(1, (int)top).Select(r => new Card((Rank)r, suit)).ToImmutableList();
-
-        var king = new Card(Rank.King, Suit.Clubs);
-        return new GameState(0, [], [],
-            [UpTo(Suit.Spades, Rank.King), UpTo(Suit.Hearts, Rank.King), UpTo(Suit.Clubs, Rank.Queen), UpTo(Suit.Diamonds, Rank.King)],
-            Enumerable.Range(0, GameState.TableauColumns)
-                .Select(c => c == 0 ? ImmutableList.Create(new TableauCard(king, FaceUp: true)) : ImmutableList<TableauCard>.Empty)
-                .ToImmutableArray());
-    }
-
     /// <summary>
     /// Clicks AUTO on a fresh deal (nothing happens), then in a game one card from won, and
-    /// checks the last card flies up and the win shows once it lands. Returns a problem
+    /// checks the last card flies up and the cascade follows once it lands. Returns a problem
     /// description, or null if all is well.
     /// </summary>
     private static string? CheckAuto(GameState game)
@@ -213,30 +200,30 @@ public static class HeadlessModes
         view.PointerUp(press);
         if (view.IsAutoCompleting || view.State != game) return "AUTO did something with face-down cards still on the table";
 
-        view.State = OneKingFromWon();
+        view.State = FrameScripts.OneKingFromWon(0);
         view.PointerDown(press);
         view.PointerUp(press);
         if (!view.IsAutoCompleting) return "AUTO did not start in a game one card from won";
         clock.Now = TableView.AutoStartDelay + TableView.AutoFlySeconds / 2;
         if (!Rules.IsWon(view.State!) || !view.IsAnimating) return "the last card is not on its way up halfway through auto-complete";
-        clock.Now = TableView.AutoStartDelay + TableView.AutoFlySeconds + 0.05;
-        if (view.IsAnimating) return "auto-complete never finished";
-        if (!IsNavy(ReadPixel(Snapshot(view), new Point(OffscreenRenderer.FrameWidth * 0.315, OffscreenRenderer.FrameHeight * 0.5))))
-            return "no win banner after auto-complete";
+        double landed = TableView.AutoStartDelay + TableView.AutoFlySeconds;
+        if (view.CascadeStartsAt is not { } starts || Math.Abs(starts - (landed + TableView.CascadePause)) > 1e-9)
+            return "the cascade is not timed to follow the last card landing after auto-complete";
         return null;
     }
 
     /// <summary>
     /// Sets up a game one card from won (the king of clubs alone in column 1), double-clicks
-    /// the king, and checks it flies up, the game is won and the win banner shows only once
-    /// it has landed. Returns a problem description, or null if all is well.
+    /// the king, and checks it flies up and lands; then the cascade: cards leave the
+    /// foundations and leave trails, the win banner shows only once it is over, and a click
+    /// deals the next game. Returns a problem description, or null if all is well.
     /// </summary>
     private static string? CheckWin()
     {
-        var almost = OneKingFromWon();
+        var almost = FrameScripts.OneKingFromWon(0);
 
         var clock = new ManualClock();
-        var view = new TableView { State = almost, Clock = clock };
+        var view = new TableView { State = almost, Clock = clock, NextSeed = won => 77 };
         var size = new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight);
         var layout = new TableLayout(size);
         OffscreenRenderer.Render(view);
@@ -258,10 +245,31 @@ public static class HeadlessModes
 
         clock.Now = 0.2 + DragController.SendSeconds + 0.05;
         var won = Snapshot(view);
-        if (view.IsAnimating) return "the last king never landed";
-        if (!IsNavy(ReadPixel(won, bannerSample))) return $"no win banner once the game is won (got {ReadPixel(won, bannerSample)})";
         if (!IsIvory(ReadPixel(won, CardPainter.DesignToTarget(layout.FoundationRect(2), new Point(5, 175)))))
             return "the king did not land on the clubs foundation";
+        if (IsNavy(ReadPixel(won, bannerSample))) return "the win banner shows before the cascade";
+        if (view.CascadeStartsAt is not { } starts || view.CascadeEndsAt is not { } ends)
+            return "no cascade after the win";
+        if (Math.Abs(starts - (0.2 + DragController.SendSeconds + TableView.CascadePause)) > 1e-9)
+            return "the cascade does not start a moment after the last card lands";
+
+        clock.Now = ends - 0.01;
+        Snapshot(view);
+        if (!view.IsAnimating) return "the cascade stopped before its end";
+
+        clock.Now = ends + 0.05;
+        var over = Snapshot(view);
+        if (view.IsAnimating) return "the cascade never finished";
+        if (!IsNavy(ReadPixel(over, bannerSample))) return $"no win banner after the cascade (got {ReadPixel(over, bannerSample)})";
+        var trail = ReadPixel(over, CardPainter.DesignToTarget(view.LastCascadeCopy!.Value, new Point(5, 175)));
+        if (!IsIvory(trail)) return $"the cascading cards left no trail on the felt (got {trail})";
+        if (!view.CanUndo) return "the won game has no moves to undo";
+        if (view.Undo()) return "UNDO took a move back after the cascade";
+
+        view.PointerDown(new Point(size.Width / 2, size.Height * 0.8));
+        view.PointerUp(new Point(size.Width / 2, size.Height * 0.8));
+        if (view.State!.Seed != 77 || Rules.IsWon(view.State) || view.CascadeStartsAt is not null)
+            return "a click after the cascade did not deal the next game";
         return null;
     }
 
@@ -400,7 +408,7 @@ public static class HeadlessModes
     {
         var game = GameState.Deal(FrameScripts.PreferredSeed(name) ?? DefaultSeed);
         var clock = new ManualClock();
-        var view = new TableView { State = game, Clock = clock };
+        var view = new TableView { State = game, Clock = clock, NextSeed = won => won.Seed + 1 };
         OffscreenRenderer.Render(view);
         var script = FrameScripts.Build(name, game, new TableLayout(view.RenderSize));
         if (script.Start is { } start) view.State = start;
@@ -475,7 +483,7 @@ public static class HeadlessModes
             File.Delete(old);
 
         var clock = new ManualClock();
-        var view = new TableView { State = game, Clock = clock, StaticLayerScale = scale };
+        var view = new TableView { State = game, Clock = clock, StaticLayerScale = scale, NextSeed = won => won.Seed + 1 };
         var size = new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight);
         var script = FrameScripts.Build(scriptName, game, new TableLayout(size));
         if (script.Start is { } start) view.State = start;

@@ -12,6 +12,7 @@ public partial class MainWindow : Window
         Title = $"Klondike Deluxe — Game #{game.Seed}";
         Table.FindHintsInBackground = true;
         Table.State = game;
+        Table.NewGameDealt += next => Title = $"Klondike Deluxe — Game #{next.Seed}";
     }
 
     /// <summary>Ctrl+Z takes back the last move, the same as the UNDO button; H shows a hint, the same as HINT.</summary>
