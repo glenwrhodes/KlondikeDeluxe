@@ -12,7 +12,12 @@ public sealed class GameHistory
 {
     private readonly List<PlayedMove> _played = [];
 
-    public GameHistory(GameState start) => Current = start;
+    /// <param name="movesMade">For a game already under way: the moves made before <paramref name="start"/>.</param>
+    public GameHistory(GameState start, int movesMade = 0)
+    {
+        Current = start;
+        MovesMade = movesMade;
+    }
 
     public GameState Current { get; private set; }
 

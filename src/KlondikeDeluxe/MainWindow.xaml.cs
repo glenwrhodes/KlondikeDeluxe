@@ -15,6 +15,8 @@ public partial class MainWindow : Window
         InitializeComponent();
         Title = $"Klondike Deluxe — Game #{game.Seed}";
         Table.FindHintsInBackground = true;
+        // The only place the player's own statistics file is used: recordings and --check keep theirs in memory.
+        Table.Stats = new FileStatsStore(FileStatsStore.DefaultPath);
         Table.State = game;
         Table.NewGameDealt += next => Title = $"Klondike Deluxe — Game #{next.Seed}";
 
@@ -28,6 +30,7 @@ public partial class MainWindow : Window
         };
         Loaded += (_, _) => _ticker.Start();
         Closed += (_, _) => _ticker.Stop();
+        Closing += (_, _) => Table.AbandonGame();   // leaving a game under way counts as a loss
     }
 
     /// <summary>

@@ -13,10 +13,23 @@ public readonly record struct PointerEvent(double Time, PointerAction Action, Po
 /// A scripted performance: pointer events, how long to keep recording, and the position
 /// the game should be in at the end (so --check can verify the script did what it says).
 /// <see cref="Start"/>, when set, is a position partway through the deal's game to start
-/// from, reached off camera, instead of the deal itself.
+/// from, reached off camera, instead of the deal itself; <see cref="Played"/> is how far
+/// into the game that is (moves made and seconds on the clock). <see cref="Stats"/> are the
+/// statistics the recording starts with (kept in memory, never the player's own), and
+/// <see cref="ExpectedStats"/>, when set, what they should be at the end.
 /// </summary>
-public sealed record FrameScript(string Name, double Duration, IReadOnlyList<PointerEvent> Events, GameState Expected, GameState? Start = null)
+public sealed record FrameScript(string Name, double Duration, IReadOnlyList<PointerEvent> Events, GameState Expected, GameState? Start = null,
+    (int Moves, double Seconds)? Played = null, Statistics? Stats = null, Statistics? ExpectedStats = null)
 {
+    /// <summary>Set a table up to perform this script: its statistics, and where in the game it starts.</summary>
+    public void Prepare(TableView view)
+    {
+        view.Stats = new MemoryStatsStore(Stats);
+        if (Start is not { } start) return;
+        if (Played is { } played) view.StartFrom(start, played.Moves, played.Seconds);
+        else view.State = start;
+    }
+
     public int FrameCount => (int)Math.Ceiling(Duration * FrameScripts.FramesPerSecond) + 1;
 }
 
@@ -49,6 +62,7 @@ public static class FrameScripts
                          Prefers: state => FinishStart(state) is { } start && CardsLeft(start) >= 30 && start.Stock.Count + start.Waste.Count >= 6),
         ["cascade"] = new(CascadeDemo),
         ["newgame"] = new(NewGameDemo, Suits: state => HintPlan(state) is not null, Prefers: state => HintPlan(state, varied: true) is not null),
+        ["stats"] = new(StatsDemo),
     };
 
     public static IEnumerable<string> Names => Scripts.Keys;
@@ -232,6 +246,40 @@ public static class FrameScripts
         var size = layout.TableSize;
         AddClick(events, click, new Point(size.Width * 0.5, size.Height * 0.8));
         return new FrameScript("cascade", click + 1.5, events, Expected: GameState.Deal(state.Seed + 1), Start: start);
+    }
+
+    /// <summary>The record the "stats" script starts from: a few games in, on a winning streak.</summary>
+    public static readonly Statistics StatsDemoStart = new(GamesPlayed: 11, GamesWon: 6, CurrentStreak: 2, BestStreak: 3, BestTimeSeconds: 251, FewestMoves: 139);
+
+    /// <summary>How far into its game the "stats" script starts: moves made, and seconds on the clock.</summary>
+    public const int StatsDemoMoves = 147;
+    public const double StatsDemoSeconds = 233;
+
+    /// <summary>
+    /// A game under way, one king from won, with a few games already on the record. STATS is
+    /// pressed and the panel shows the record so far; a click closes it. Then the last king is
+    /// double-clicked up, the cards cascade off, and the panel comes back as YOU WIN with the
+    /// win counted in: one more game and win, the streak up to three, and a new best time.
+    /// </summary>
+    private static FrameScript StatsDemo(GameState state, TableLayout layout)
+    {
+        var start = OneKingFromWon(state.Seed);
+        var events = new List<PointerEvent>();
+
+        var stats = layout.StatsButtonRect;
+        AddClick(events, 1.0, new Point(stats.X + stats.Width * 0.5, stats.Y + stats.Height * 0.5));
+        var panel = layout.StatsPanelRect;
+        AddClick(events, 4.5, new Point(panel.X + panel.Width * 0.5, panel.Y + panel.Height * 0.6));   // a moment to read it
+
+        var king = layout.TableauCardRects(0, start.Tableau[0])[^1];
+        double second = AddDoubleClick(events, 5.5, new Point(king.X + king.Width * 0.5, king.Y + king.Height * 0.55));
+        var won = Rules.Apply(start, new Move(Pile.Tableau(0), Pile.Foundation(2)));
+        double lands = second + DragController.SendSeconds;
+        double ends = lands + TableView.CascadePause + CascadePlayer.Duration(won, layout);
+
+        var expected = StatsDemoStart.WithWin(StatsDemoSeconds + lands, StatsDemoMoves + 1);
+        return new FrameScript("stats", ends + 4.0, events, Expected: won, Start: start,
+            Played: (StatsDemoMoves, StatsDemoSeconds), Stats: StatsDemoStart, ExpectedStats: expected);
     }
 
     /// <summary>

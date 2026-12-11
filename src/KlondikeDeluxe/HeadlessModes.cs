@@ -14,7 +14,33 @@ public static class HeadlessModes
     /// <summary>Deal used by --check and --frames when no --seed is given, so their output is repeatable.</summary>
     public const int DefaultSeed = 1;
 
+    /// <summary>
+    /// What the player's own statistics file looks like on disk (missing, or its size and
+    /// last write), so the headless modes can prove they left it alone.
+    /// </summary>
+    private static (bool Exists, long Length, DateTime Written) PlayerStatsFile()
+    {
+        var file = new FileInfo(FileStatsStore.DefaultPath);
+        return file.Exists ? (true, file.Length, file.LastWriteTimeUtc) : (false, 0, default);
+    }
+
     public static int RunCheck(int seed)
+    {
+        try
+        {
+            var statsFile = PlayerStatsFile();
+            int result = RunAllChecks(seed);
+            if (result == 0 && PlayerStatsFile() != statsFile)
+                return Fail($"the player's statistics file was touched: {FileStatsStore.DefaultPath}");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            return Fail(ex.ToString());
+        }
+    }
+
+    private static int RunAllChecks(int seed)
     {
         try
         {
@@ -70,6 +96,9 @@ public static class HeadlessModes
             if (CheckStatus(game) is { } statusProblem)
                 return Fail(statusProblem);
 
+            if (CheckStats(game) is { } statsProblem)
+                return Fail(statsProblem);
+
             var hintTimer = System.Diagnostics.Stopwatch.StartNew();
             Hint.Find(game);
             long hintMs = hintTimer.ElapsedMilliseconds;
@@ -96,6 +125,8 @@ public static class HeadlessModes
                 $"double-clicking the last king up wins, the cards cascade off leaving trails, then the banner, and a click deals again; " +
                 $"UNDO takes a draw back; " +
                 $"the status panel counts moves and undos, times the game from the first move to the win, and NEW starts it again; " +
+                $"statistics count a game given up as a loss and a win with its time and moves, take an undone win back off, and STATS shows them; " +
+                $"the player's own statistics file was left alone; " +
                 $"HINT lights a legal move (found in {hintMs} ms) and says when there are none; " +
                 $"AUTO waits for every card to be face up, then finishes the game; " +
                 $"scripts end where expected: {string.Join(", ", scripts)}");
@@ -388,6 +419,76 @@ public static class HeadlessModes
     }
 
     /// <summary>
+    /// Statistics, on an in-memory store: a table left to itself keeps them in memory; a game
+    /// given up before any move doesn't count, one given up after a move is a loss; STATS opens
+    /// the panel and the next click only closes it; a win is recorded with its time and moves,
+    /// comes back off if the winning move is undone, and a new deal after a win adds no loss.
+    /// Returns a problem description, or null if all is well.
+    /// </summary>
+    private static string? CheckStats(GameState game)
+    {
+        if (new TableView().Stats is not MemoryStatsStore) return "a table keeps its statistics outside memory without being told to";
+
+        var clock = new ManualClock();
+        var store = new MemoryStatsStore();
+        var view = new TableView { State = game, Clock = clock, Stats = store, NextSeed = s => s.Seed + 1 };
+        var layout = new TableLayout(new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight));
+        OffscreenRenderer.Render(view);
+
+        void Click(Point p, double wait)
+        {
+            view.PointerDown(p);
+            view.PointerUp(p);
+            clock.Now += wait;
+        }
+        static Point Centre(Rect r) => new(r.X + r.Width / 2, r.Y + r.Height / 2);
+        var stock = Centre(layout.StockRect);
+        var newGame = Centre(layout.NewButtonRect);
+
+        Click(newGame, 0.3);
+        if (store.Load() != Statistics.Empty) return "a game given up before any move counted";
+        Click(stock, TableView.DealSeconds + 0.05);
+        Click(newGame, 0.3);
+        if (store.Load() is not { GamesPlayed: 1, GamesWon: 0, CurrentStreak: 0 }) return $"a game given up after a move did not count as a loss ({store.Load()})";
+        var afterLoss = store.Load();
+
+        // STATS opens the panel over the table; the next click only closes it.
+        Click(Centre(layout.StatsButtonRect), 0.3);
+        var panel = layout.StatsPanelRect;
+        var panelSample = new Point(panel.X + panel.Width * 0.03, panel.Y + panel.Height * 0.5);
+        if (!view.StatsShowing || !IsNavy(ReadPixel(Snapshot(view), panelSample))) return "STATS did not open the statistics panel";
+        var underneath = view.State;
+        Click(stock, 0.3);
+        if (view.StatsShowing || view.State != underneath) return "a click on the open statistics panel did more than close it";
+        if (IsNavy(ReadPixel(Snapshot(view), panelSample))) return "the statistics panel still shows after it was closed";
+
+        // A win from a game under way (20 moves, 100 seconds in): counted with its time and moves.
+        view.StartFrom(FrameScripts.OneKingFromWon(3), movesMade: 20, secondsPlayed: 100);
+        var king = layout.TableauCardRects(0, view.State!.Tableau[0])[^1];
+        var kingAt = new Point(king.X + king.Width / 2, king.Y + king.Height * 0.55);
+        void DoubleClickKing()
+        {
+            Click(kingAt, 0.1);
+            Click(kingAt, 0.1);
+        }
+        DoubleClickKing();
+        if (!Rules.IsWon(view.State!)) return "double-clicking the last king did not win";
+        var won = store.Load();
+        if (won is not { GamesPlayed: 2, GamesWon: 1, CurrentStreak: 1, BestStreak: 1, FewestMoves: 21 } || won.BestTimeSeconds is not (> 100 and < 101))
+            return $"the win was not recorded with its time and moves ({won})";
+
+        // Undone before the cascade: the win comes off. Won again: it goes back on, with the undo and the second win counted as moves.
+        Click(Centre(layout.UndoButtonRect), 0.6);
+        if (store.Load() != afterLoss) return $"undoing the winning move did not take the win back off ({store.Load()})";
+        DoubleClickKing();
+        if (store.Load() is not { GamesPlayed: 2, GamesWon: 1, FewestMoves: 23 }) return $"winning again after an undo was not recorded ({store.Load()})";
+        var final = store.Load();
+        Click(newGame, 0.3);
+        if (store.Load() != final) return "dealing a new game after a win counted a loss";
+        return null;
+    }
+
+    /// <summary>
     /// Clicks HINT on the deal and checks a legal move glows gold, and that the glow goes
     /// when a card is touched. Then, in a position where nothing can move, checks HINT shows
     /// "no moves left" instead. Returns a problem description, or null if all is well.
@@ -479,7 +580,7 @@ public static class HeadlessModes
         var view = new TableView { State = game, Clock = clock, NextSeed = won => won.Seed + 1 };
         OffscreenRenderer.Render(view);
         var script = FrameScripts.Build(name, game, new TableLayout(view.RenderSize));
-        if (script.Start is { } start) view.State = start;
+        script.Prepare(view);
 
         Play(view, clock, script, onFrame: null);
         clock.Now = script.Duration;
@@ -487,6 +588,11 @@ public static class HeadlessModes
         if (view.State!.Describe() != script.Expected.Describe())
             return $"ended in the wrong position.{Environment.NewLine}Expected:{Environment.NewLine}{script.Expected.Describe()}" +
                 $"{Environment.NewLine}Got:{Environment.NewLine}{view.State.Describe()}";
+        // Statistics: the same, allowing the time to differ by the frame the click fell on.
+        if (script.ExpectedStats is { } expected && view.Stats.Load() is var got
+            && (got with { BestTimeSeconds = null } != expected with { BestTimeSeconds = null }
+                || Math.Abs((got.BestTimeSeconds ?? -1) - (expected.BestTimeSeconds ?? -1)) > 1.0 / FrameScripts.FramesPerSecond + 1e-9))
+            return $"ended with the wrong statistics: expected {expected}, got {got}";
         return null;
     }
 
@@ -528,7 +634,10 @@ public static class HeadlessModes
             }
 
             var timer = System.Diagnostics.Stopwatch.StartNew();
+            var statsFile = PlayerStatsFile();
             int written = RecordScript(directory, scale, game, scriptName);
+            if (PlayerStatsFile() != statsFile)
+                return Fail($"the recording touched the player's statistics file: {FileStatsStore.DefaultPath}");
             ConsoleOutput.Line($"frames: game #{seed} (face up: {faceUp}), script '{scriptName}': wrote {written} frames " +
                 $"({(double)written / FrameScripts.FramesPerSecond:F2} s at {FrameScripts.FramesPerSecond} fps) to {Path.GetFullPath(directory)} " +
                 $"in {timer.Elapsed.TotalSeconds:F0} s");
@@ -554,7 +663,7 @@ public static class HeadlessModes
         var view = new TableView { State = game, Clock = clock, StaticLayerScale = scale, NextSeed = won => won.Seed + 1 };
         var size = new Size(OffscreenRenderer.FrameWidth, OffscreenRenderer.FrameHeight);
         var script = FrameScripts.Build(scriptName, game, new TableLayout(size));
-        if (script.Start is { } start) view.State = start;
+        script.Prepare(view);
         OffscreenRenderer.Render(view);  // lay the view out before the first pointer event
 
         // PNG encoding is the slowest part of a frame, so it runs on background threads,

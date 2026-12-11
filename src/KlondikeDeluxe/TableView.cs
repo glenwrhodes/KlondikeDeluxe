@@ -75,6 +75,58 @@ public sealed class TableView : FrameworkElement
         return true;
     }
 
+    /// <summary>
+    /// Where wins and losses are recorded. In memory unless set: only the window gives it the
+    /// player's own file, so recordings and checks can never change the player's statistics.
+    /// </summary>
+    public IStatsStore Stats { get; set; } = new MemoryStatsStore();
+
+    // The win recorded for this game, and the statistics from before it (put back if the winning move is undone).
+    private (Statistics Before, Statistics After)? _winRecord;
+    private bool _lossRecorded;
+    private bool _statsOpen;
+    private Statistics _panelStats = Statistics.Empty;
+    private double _statsFlashAt = double.NegativeInfinity;
+
+    /// <summary>True while the STATS panel is open (a click anywhere closes it).</summary>
+    public bool StatsShowing => _statsOpen;
+
+    /// <summary>
+    /// This game is being given up (a new deal, or closing the game): if a move was made in it
+    /// and it isn't won, it counts as a loss. Returns true if a loss was recorded.
+    /// </summary>
+    public bool AbandonGame()
+    {
+        if (_history is not { MovesMade: > 0 } || _winRecord is not null || _lossRecorded || Rules.IsWon(_state!)) return false;
+        Stats.Save(Stats.Load().WithLoss());
+        _lossRecorded = true;
+        return true;
+    }
+
+    /// <summary>Open the STATS panel: games played and won, win rate, streaks, best time and fewest moves.</summary>
+    public bool ShowStats()
+    {
+        if (_state is null || _drag.IsHeld || IsAutoCompleting || _cascade is not null) return false;
+        _panelStats = Stats.Load();
+        _statsOpen = true;
+        _statsFlashAt = Clock.Now;
+        _hintAt = double.NegativeInfinity;
+        Redraw();
+        return true;
+    }
+
+    /// <summary>
+    /// Carry on a game already under way from <paramref name="state"/>, with
+    /// <paramref name="movesMade"/> moves and <paramref name="secondsPlayed"/> on the clock
+    /// so far (for recordings that start partway through a game). The moves before it can't be undone.
+    /// </summary>
+    public void StartFrom(GameState state, int movesMade, double secondsPlayed)
+    {
+        State = state;
+        _history = new GameHistory(state, movesMade);
+        if (movesMade > 0) _startedAt = Clock.Now - secondsPlayed;
+    }
+
     /// <summary>When the win cascade starts and ends on <see cref="Clock"/>; null until the game is won.</summary>
     public double? CascadeStartsAt => _cascade?.StartsAt;
     public double? CascadeEndsAt => _cascade?.EndsAt;
@@ -87,6 +139,7 @@ public sealed class TableView : FrameworkElement
     /// <summary>Deal the next game (after a win): a fresh table, a fresh history.</summary>
     private void DealNewGame()
     {
+        AbandonGame();
         State = GameState.Deal(NextSeed(_state!));
         NewGameDealt?.Invoke(_state!);
     }
@@ -170,6 +223,9 @@ public sealed class TableView : FrameworkElement
             _cascade = null;
             _hintAt = double.NegativeInfinity;
             _startedAt = _stoppedAt = null;
+            _winRecord = null;
+            _lossRecorded = false;
+            _statsOpen = false;
             _autoOfferedAt = value is not null && AutoComplete.CanFinish(value) ? Clock.Now : double.NegativeInfinity;
             InvalidateVisual();
         }
@@ -270,8 +326,14 @@ public sealed class TableView : FrameworkElement
             _autoOfferedAt = Clock.Now;   // the last card has turned over: AUTO lights up
         if (Rules.IsWon(_state))
         {
-            _stoppedAt = Clock.Now;
+            // The clock stops as the winning card comes to rest (for auto-complete, at its
+            // scheduled time, so the recorded time doesn't depend on when a frame was drawn).
+            _stoppedAt = landsAt ?? Clock.Now;
             _cascade = new CascadePlayer(_state, new TableLayout(RenderSize), (landsAt ?? Clock.Now) + CascadePause);
+            var before = Stats.Load();
+            var after = before.WithWin(ElapsedSeconds, MovesMade);
+            Stats.Save(after);
+            _winRecord = (before, after);
         }
         return _state;
     }
@@ -335,7 +397,7 @@ public sealed class TableView : FrameworkElement
             _autoFlyers.RemoveAll(f => now >= f.StartsAt + AutoFlySeconds);
             return _drag.IsBusy(now) || _flips.Count > 0 || _flights.Count > 0 || _autoQueue.Count > 0 || _autoFlyers.Count > 0
                 || (_cascade is not null && now < _cascade.EndsAt)
-                || now < Math.Max(Math.Max(_undoFlashAt, _hintFlashAt), Math.Max(_autoFlashAt, _newFlashAt)) + ButtonFlashSeconds
+                || now < Math.Max(Math.Max(_undoFlashAt, _hintFlashAt), Math.Max(Math.Max(_autoFlashAt, _newFlashAt), _statsFlashAt)) + ButtonFlashSeconds
                 || now < _hintAt + HintSeconds
                 || (now < _autoOfferedAt + HintSeconds && _autoQueue.Count == 0 && _state is not null && AutoComplete.CanFinish(_state));
         }
@@ -367,6 +429,15 @@ public sealed class TableView : FrameworkElement
         double now = Clock.Now;
         var layout = new TableLayout(RenderSize);
 
+        // The STATS panel is open: a click anywhere closes it, and does nothing else.
+        if (_statsOpen)
+        {
+            _statsOpen = false;
+            _lastPress = null;
+            Redraw();
+            return;
+        }
+
         // Won: once the cascade has begun, a click anywhere deals the next game (cutting the
         // cascade short if it is still running). Before that, only UNDO and NEW still work.
         if (_cascade is not null)
@@ -381,6 +452,12 @@ public sealed class TableView : FrameworkElement
         {
             _lastPress = null;
             NewGame();
+            return;
+        }
+        if (layout.StatsButtonRect.Contains(p))
+        {
+            _lastPress = null;
+            ShowStats();
             return;
         }
         if (layout.AutoButtonRect.Contains(p))
@@ -495,6 +572,11 @@ public sealed class TableView : FrameworkElement
             // Not won after all: the clock carries on from where it stopped.
             _startedAt += now - stopped;
             _stoppedAt = null;
+        }
+        if (_winRecord is { } record)
+        {
+            Stats.Save(record.Before);   // ... and the win comes off the record
+            _winRecord = null;
         }
 
         if (move.From.Kind == PileKind.Stock)
@@ -741,6 +823,7 @@ public sealed class TableView : FrameworkElement
             DrawGlow(dc, layout.AutoButtonRect, layout.CardWidth,
                 Math.Min(Easing.Clamp01(offered / 0.15), Easing.Clamp01((HintSeconds - offered) / 0.35)), offered / GlowPulseSeconds % 1);
         DrawButton(dc, layout.NewButtonRect, "NEW", _autoQueue.Count == 0, flash: 1 - (now - _newFlashAt) / ButtonFlashSeconds);
+        DrawButton(dc, layout.StatsButtonRect, "STATS", _autoQueue.Count == 0 && _cascade is null, flash: 1 - (now - _statsFlashAt) / ButtonFlashSeconds);
         DrawStatus(dc, layout.StatusRect);
 
         foreach (var flip in _flips)
@@ -796,8 +879,13 @@ public sealed class TableView : FrameworkElement
             for (int i = 0; i < m.Rects.Length; i++)
                 DrawLifted(dc, _drag.Cards[i], m.Rects[i], m.Lift);
 
-        if (_cascade is not null && now >= _cascade.EndsAt)
-            DrawWinBanner(dc);
+        if (_cascade is not null && now >= _cascade.EndsAt && _winRecord is { } record)
+            DrawStatsPanel(dc, layout, record.After, record.Before, won: true);
+        else if (_statsOpen)
+        {
+            dc.DrawRectangle(Deco.Solid(Color.FromArgb(0x70, 0, 0, 0)), null, new Rect(RenderSize));   // dim the table behind
+            DrawStatsPanel(dc, layout, _panelStats, before: null, won: false);
+        }
     }
 
     /// <summary>
@@ -859,33 +947,91 @@ public sealed class TableView : FrameworkElement
         dc.DrawRoundedRectangle(null, new Pen(Gold(0.8 * (1 - phase)), 4 * u), ripple, radius + spread, radius + spread);
     }
 
-    /// <summary>For now, a simple panel across the middle of the table: navy, gold-framed, "YOU WIN".</summary>
-    private void DrawWinBanner(DrawingContext dc)
+    private static readonly Brush PanelFill = Deco.Solid(Color.FromArgb(0xF0, Deco.NavyColor.R, Deco.NavyColor.G, Deco.NavyColor.B));
+    private static readonly Brush PanelBand = Deco.Solid(Color.FromArgb(0x90, 0x24, 0x36, 0x5E));
+    private static readonly Brush PlateFill = Deco.Solid(Color.FromArgb(0xC8, Deco.NavyColor.R, Deco.NavyColor.G, Deco.NavyColor.B));
+
+    /// <summary>
+    /// The statistics panel over the middle of the table: navy, framed twice in gold, a title,
+    /// then one row per figure, its name in gold on the left and the figure in ivory on the
+    /// right. After a win (<paramref name="won"/>) it is titled YOU WIN, says how this game
+    /// went, and marks each record the game has just set (compared with <paramref name="before"/>)
+    /// NEW BEST. Under it, on the felt, what a click will do.
+    /// </summary>
+    private void DrawStatsPanel(DrawingContext dc, TableLayout layout, Statistics stats, Statistics? before, bool won)
     {
-        double w = RenderSize.Width, h = RenderSize.Height;
-        var panel = new Rect(w * 0.3, h * 0.42, w * 0.4, h * 0.16);
-        double edge = h * 0.004;
-        dc.DrawRoundedRectangle(Deco.Solid(Color.FromArgb(0xF0, Deco.NavyColor.R, Deco.NavyColor.G, Deco.NavyColor.B)),
-            new Pen(Deco.Gold, edge * 1.5), panel, edge * 3, edge * 3);
-        var inner = panel;
+        var p = layout.StatsPanelRect;
+        double h = RenderSize.Height, edge = h * 0.004, cx = p.X + p.Width / 2;
+        dc.DrawRoundedRectangle(PanelFill, new Pen(Deco.Gold, edge * 1.5), p, edge * 3, edge * 3);
+        var inner = p;
         inner.Inflate(-edge * 4, -edge * 4);
         dc.DrawRoundedRectangle(null, new Pen(Deco.Gold, edge * 0.6), inner, edge * 2, edge * 2);
 
-        const string Text = "YOU WIN";
-        double size = panel.Height * 0.5;
-        var bounds = Deco.Text(Text, Deco.LegendFace, size, out _).Bounds;
-        Deco.DrawTrackedText(dc, Text, Deco.Gold, size, tracking: size * 0.18, centreX: panel.X + panel.Width / 2,
-            top: panel.Y + panel.Height / 2 - (bounds.Top + bounds.Height / 2));
+        // Draw text so its capitals are centred on the line at y.
+        void Line(string text, Brush brush, Typeface face, double size, double tracking, double x, double y)
+        {
+            var caps = Deco.Text("HMX0", face, size, out _).Bounds;
+            Deco.DrawTrackedText(dc, text, brush, size, tracking, x, y - (caps.Top + caps.Height / 2), face);
+        }
+        double Width(string text, double size, double tracking) => Deco.TrackedWidth(text, size, tracking, Deco.ButtonFace);
 
-        // Under the panel, on the felt: what to do next.
-        const string Next = "CLICK FOR A NEW GAME";
+        // Title, and (after a win) how this game went.
+        double titleSize = won ? h * 0.075 : h * 0.052;
+        Line(won ? "YOU WIN" : "STATISTICS", Deco.Gold, Deco.LegendFace, titleSize, titleSize * 0.18, cx, p.Y + p.Height * (won ? 0.11 : 0.14));
+        if (won)
+        {
+            double sub = h * 0.024;
+            Line($"THIS GAME   {FormatTime(ElapsedSeconds)}   ·   {MovesMade} MOVES", StatusValue, Deco.ButtonFace, sub, sub * 0.15, cx, p.Y + p.Height * 0.215);
+        }
+        double ruleY = p.Y + p.Height * 0.27, half = p.Width * 0.38, d = h * 0.006;
+        dc.DrawLine(new Pen(Deco.Gold, edge * 0.5), new Point(cx - half, ruleY), new Point(cx + half, ruleY));
+        dc.DrawGeometry(Deco.LabelGold, null, Deco.Polygon(cx, ruleY - d, cx + d, ruleY, cx, ruleY + d, cx - d, ruleY));
+
+        string Or(object? value) => value?.ToString() ?? "—";
+        var rows = new (string Label, string Value, bool NewBest)[]
+        {
+            ("GAMES PLAYED", stats.GamesPlayed.ToString(), false),
+            ("GAMES WON", stats.GamesWon.ToString(), false),
+            ("WIN RATE", $"{Math.Round(stats.WinRate * 100, MidpointRounding.AwayFromZero):0}%", false),
+            ("CURRENT STREAK", stats.CurrentStreak.ToString(), false),
+            ("BEST STREAK", stats.BestStreak.ToString(), before is not null && stats.BestStreak > before.BestStreak),
+            ("BEST TIME", stats.BestTimeSeconds is { } best ? FormatTime(best) : "—",
+                before is not null && stats.BestTimeSeconds is { } now && !(before.BestTimeSeconds <= now)),
+            ("FEWEST MOVES", Or(stats.FewestMoves), before is not null && stats.FewestMoves is { } fewest && !(before.FewestMoves <= fewest)),
+        };
+
+        double top = p.Y + p.Height * 0.31, rowHeight = p.Height * 0.635 / rows.Length;
+        double left = p.X + p.Width * 0.08, right = p.Right - p.Width * 0.08;
+        double labelSize = h * 0.021, valueSize = h * 0.03, tagSize = h * 0.017;
+        for (int i = 0; i < rows.Length; i++)
+        {
+            var (label, value, newBest) = rows[i];
+            double y = top + (i + 0.5) * rowHeight;
+            if (i % 2 == 1)
+                dc.DrawRoundedRectangle(PanelBand, null, new Rect(p.X + p.Width * 0.05, y - rowHeight / 2, p.Width * 0.9, rowHeight), edge, edge);
+
+            double labelWidth = Width(label, labelSize, labelSize * 0.2);
+            Line(label, Deco.LabelGold, Deco.ButtonFace, labelSize, labelSize * 0.2, left + labelWidth / 2, y);
+            double valueWidth = Width(value, valueSize, valueSize * 0.05);
+            Line(value, StatusValue, Deco.ButtonFace, valueSize, valueSize * 0.05, right - valueWidth / 2, y);
+
+            if (newBest)   // a gold tag just left of the figure
+            {
+                const string Tag = "NEW BEST";
+                double tagWidth = Width(Tag, tagSize, tagSize * 0.2);
+                var pill = new Rect(right - valueWidth - h * 0.014 - tagWidth - tagSize * 1.6, y - tagSize * 0.95, tagWidth + tagSize * 1.6, tagSize * 1.9);
+                dc.DrawRoundedRectangle(Deco.Gold, null, pill, pill.Height / 2, pill.Height / 2);
+                Line(Tag, Deco.Solid(Deco.NavyColor), Deco.ButtonFace, tagSize, tagSize * 0.2, pill.X + pill.Width / 2, y);
+            }
+        }
+
+        // Under the panel, on the felt: what a click does now.
+        string next = won ? "CLICK FOR A NEW GAME" : "CLICK TO CLOSE";
         double small = h * 0.024;
-        var plate = new Rect(w * 0.37, panel.Bottom + h * 0.02, w * 0.26, small * 2.1);
-        dc.DrawRoundedRectangle(Deco.Solid(Color.FromArgb(0xC8, Deco.NavyColor.R, Deco.NavyColor.G, Deco.NavyColor.B)), null,
-            plate, plate.Height / 2, plate.Height / 2);
-        var nextBounds = Deco.Text(Next, Deco.ButtonFace, small, out _).Bounds;
-        Deco.DrawTrackedText(dc, Next, Deco.LabelGold, small, tracking: small * 0.22, centreX: w / 2,
-            top: plate.Y + plate.Height / 2 - (nextBounds.Top + nextBounds.Height / 2), face: Deco.ButtonFace);
+        double plateWidth = Width(next, small, small * 0.22) + small * 3;
+        var plate = new Rect(cx - plateWidth / 2, p.Bottom + h * 0.02, plateWidth, small * 2.1);
+        dc.DrawRoundedRectangle(PlateFill, null, plate, plate.Height / 2, plate.Height / 2);
+        Line(next, Deco.LabelGold, Deco.ButtonFace, small, small * 0.22, cx, plate.Y + plate.Height / 2);
     }
 
     private static readonly Brush ButtonFill = Deco.Solid(Color.FromArgb(0xF0, Deco.NavyColor.R, Deco.NavyColor.G, Deco.NavyColor.B));

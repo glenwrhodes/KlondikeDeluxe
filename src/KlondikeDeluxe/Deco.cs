@@ -137,6 +137,18 @@ public static class Deco
         }
     }
 
+    /// <summary>How wide <see cref="DrawTrackedText"/> draws <paramref name="text"/>, for lining it up on its left or right end.</summary>
+    public static double TrackedWidth(string text, double size, double tracking, Typeface? face = null)
+    {
+        double total = 0;
+        foreach (char ch in text)
+        {
+            Text(ch.ToString(), face ?? LegendFace, size, out double advance);
+            total += advance;
+        }
+        return total + tracking * Math.Max(text.Length - 1, 0);
+    }
+
     public static SolidColorBrush Solid(Color c) => Frozen(new SolidColorBrush(c));
 
     public static T Frozen<T>(T f) where T : Freezable

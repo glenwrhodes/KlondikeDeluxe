@@ -54,6 +54,10 @@ public sealed class TableLayout
     public Rect HintButtonRect => ButtonRect(1);
     public Rect AutoButtonRect => ButtonRect(2);
     public Rect NewButtonRect => ButtonRect(3);
+    public Rect StatsButtonRect => ButtonRect(4);
+
+    /// <summary>The statistics panel (and, after a win, the YOU WIN panel): over the middle of the table.</summary>
+    public Rect StatsPanelRect => new(TableSize.Width * 0.3, TableSize.Height * 0.16, TableSize.Width * 0.4, TableSize.Height * 0.62);
 
     /// <summary>
     /// The status panel (game number, moves, time): in the left-hand margin, mirroring the
